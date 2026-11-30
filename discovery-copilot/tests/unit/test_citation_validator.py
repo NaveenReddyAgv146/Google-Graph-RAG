@@ -133,7 +133,8 @@ def test_valid_claims_pass_with_100_percent_precision(sample_evidence_pack):
     assert all(value not in rendered for value in ("card_uber", "chunk_uber_2", "doc_uber"))
 
 
-def test_talk_track_keeps_cited_claim_and_flags_unverified_target(sample_evidence_pack):
+@pytest.mark.parametrize("excerpt", ["50% reduction in wait time", "Confidential.pdf"])
+def test_talk_track_keeps_cited_claim_and_flags_unverified_target(sample_evidence_pack, excerpt):
     query = "Can we claim a 50% reduction in wait time? Give me one safe sentence."
     pack = sample_evidence_pack.model_copy(update={"query": query})
     claim = GroundedClaim(
@@ -151,7 +152,7 @@ def test_talk_track_keeps_cited_claim_and_flags_unverified_target(sample_evidenc
         SynthesisResult(
             summary="Unverified draft",
             answer_style="talk_track",
-            unverified_request_excerpt="50% reduction in wait time",
+            unverified_request_excerpt=excerpt,
             claims=[claim],
         ),
         pack,
@@ -159,7 +160,10 @@ def test_talk_track_keeps_cited_claim_and_flags_unverified_target(sample_evidenc
     assert result.summary.startswith("**Suggested talk track**")
     assert "Uber - 2008.pdf, Page 8" in result.summary
     assert "50%" not in result.summary
-    assert "50% reduction in wait time" in result.insufficient_evidence_notes[0]
+    if excerpt in query:
+        assert excerpt in result.insufficient_evidence_notes[0]
+    else:
+        assert not result.insufficient_evidence_notes
 
 
 @pytest.mark.parametrize(

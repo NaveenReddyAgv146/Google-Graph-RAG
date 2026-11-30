@@ -331,12 +331,12 @@ class CitationValidator:
                         latency_ms=synthesis_result.latency_ms,
                     )
                 ref = source_claim.evidence_refs[0]
-                location = f"Page {ref.page_number}" if ref.page_number else (
-                    f"Slide {ref.slide_number}" if ref.slide_number else None
-                )
-                source = ", ".join(filter(None, (source_filename(ref.document_name), location)))
-                clean_summary = f"The closest approved source is **{source}**."
                 validated_claims = [source_claim.model_copy(update={"evidence_refs": [ref]})]
+                clean_summary = self._format_claim(validated_claims[0])
+            elif synthesis_result.answer_style in {"direct", "talk_track"}:
+                clean_summary = "\n\n".join(self._format_claim(claim) for claim in validated_claims)
+                if synthesis_result.answer_style == "talk_track":
+                    clean_summary = f"**Suggested talk track**\n\n{clean_summary}"
             else:
                 clean_summary = self._build_summary_from_validated_claims(validated_claims)
         else:
@@ -347,6 +347,19 @@ class CitationValidator:
             is_response_valid = False
 
         suggested_questions = []
+        evidence_notes = []
+        if validated_claims and synthesis_result.disposition == "answer":
+            # Only echo a bounded excerpt of the user's own request.
+            excerpt = " ".join((synthesis_result.unverified_request_excerpt or "").split())
+            query = " ".join(evidence_pack.query.split())
+            if 0 < len(excerpt) <= 200:
+                match = re.search(rf"(?<!\w){re.escape(excerpt)}(?!\w)", query, re.IGNORECASE)
+                if match:
+                    safe_excerpt = re.sub(r"([\\`*_{}\[\]()<>#!|])", r"\\\1", match.group())
+                    evidence_notes.append(f"Approved evidence did not verify this requested claim: {safe_excerpt}")
+        if validated_claims and not evidence_notes and synthesis_result.insufficient_evidence_notes:
+            evidence_notes.append("Approved evidence did not cover every requested detail.")
+
         if validated_claims and synthesis_result.disposition == "answer":
             for raw_question in synthesis_result.suggested_questions[:5]:
                 question = " ".join(raw_question.split())
@@ -359,16 +372,27 @@ class CitationValidator:
             validated_claims=validated_claims,
             suggested_questions=suggested_questions,
             rejected_claims=rejected_claims,
-            insufficient_evidence_notes=(
-                ["Approved evidence did not cover every requested detail."]
-                if validated_claims and synthesis_result.insufficient_evidence_notes else []
-            ),
+            insufficient_evidence_notes=evidence_notes,
             validation_details=validation_details,
             precision=round(precision, 4),
             quote_fidelity=round(quote_fidelity, 4),
             misattribution_count=misattributions_count,
             latency_ms=synthesis_result.latency_ms,
         )
+
+    @staticmethod
+    def _format_claim(claim: GroundedClaim) -> str:
+        ref_tags = []
+        for ref in claim.evidence_refs:
+            parts = [source_filename(ref.document_name)]
+            if ref.page_number is not None:
+                parts.append(f"Page {ref.page_number}")
+            elif ref.slide_number is not None:
+                parts.append(f"Slide {ref.slide_number}")
+            ref_tags.append(f"[{', '.join(parts)}]")
+        citations = " " + " ".join(dict.fromkeys(ref_tags)) if ref_tags else ""
+        type_indicator = "[Inference] " if claim.claim_type == ClaimType.ARCHITECTURAL_INFERENCE else ""
+        return f"{type_indicator}{claim.statement}{citations}"
 
     def _build_summary_from_validated_claims(
         self,
@@ -394,17 +418,7 @@ class CitationValidator:
 
         for cust, c_list in by_customer.items():
             lines.append(f"#### {cust}")
-            for c in c_list:
-                ref_tags = []
-                for r in c.evidence_refs:
-                    anchor = f"Page {r.page_number}" if r.page_number else (f"Slide {r.slide_number}" if r.slide_number else "")
-                    tag_parts = [source_filename(r.document_name)]
-                    if anchor:
-                        tag_parts.append(anchor)
-                    ref_tags.append(f"[{', '.join(tag_parts)}]")
-                ref_str = " " + " ".join(dict.fromkeys(ref_tags)) if ref_tags else ""
-                type_indicator = "[Inference] " if c.claim_type == ClaimType.ARCHITECTURAL_INFERENCE else ""
-                lines.append(f"- {type_indicator}{c.statement}{ref_str}")
+            lines.extend(f"- {self._format_claim(claim)}" for claim in c_list)
             lines.append("")
 
         return "\n".join(lines).strip()
