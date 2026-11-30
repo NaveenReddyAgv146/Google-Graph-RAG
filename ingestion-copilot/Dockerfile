@@ -15,7 +15,7 @@
 FROM python:3.12-slim
 
 # Install uv
-COPY --from=ghcr.io/astral-sh/uv:0.8.13 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.11.29 /uv /uvx /bin/
 
 WORKDIR /workspace
 
@@ -24,17 +24,20 @@ COPY pyproject.toml README.md uv.lock ./
 # Copy workspace members required for ingestion-copilot
 COPY common ./common
 COPY ingestion-copilot ./ingestion-copilot
-COPY scripts ./scripts
+COPY discovery-copilot/pyproject.toml ./discovery-copilot/pyproject.toml
+COPY gateway/pyproject.toml ./gateway/pyproject.toml
+COPY gateway/app/config.py gateway/app/token_introspector.py ./gateway/app/
+ENV PYTHONPATH=/workspace
 
 # Set working directory to ingestion-copilot package
 WORKDIR /workspace/ingestion-copilot
 
 # Synchronize workspace dependencies for ingestion-copilot package
-RUN uv sync --frozen --package ingestion-copilot
+RUN uv sync --locked --package ingestion-copilot --no-dev
 
 ARG AGENT_VERSION=0.0.0
 ENV AGENT_VERSION=${AGENT_VERSION}
 
 EXPOSE 8080
 
-CMD ["uv", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"]

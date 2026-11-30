@@ -67,6 +67,32 @@ def test_explicit_customer_overrides_ambiguous_memory(resolver):
     assert resolved.resolved_customer == "Canva"
 
 
+@pytest.mark.parametrize("query", [
+    "Which zero-trust controls apply to our payment gateway and what does the architecture show?",
+    "What retention policy applies to our analytics pipeline and what does the architecture show?",
+])
+def test_current_subject_prevents_unrelated_memory_clarification(resolver, query):
+    memory = ConversationMemory(
+        active_customers=["Merchant Onboarding Workflow", "Fraud Scoring Pipeline"],
+        active_card_ids=["card_0000000011112222"],
+    )
+    result = resolver.resolve(query, memory)
+    assert not result.is_ambiguous
+    assert not result.resolved_card_id
+    assert result.resolved_query == query
+
+
+@pytest.mark.parametrize("query", [
+    "A prospect’s teams struggle to keep files in sync across laptops and share them reliably. Find an approved case.",
+    "A retailer needs visibility into stock levels. Their warehouse team uses spreadsheets. Find an approved example.",
+])
+def test_current_request_does_not_inherit_customers_for_local_pronouns(resolver, query):
+    result = resolver.resolve(query, ConversationMemory(active_customers=["Uber", "Canva"]))
+    assert not result.is_ambiguous
+    assert result.resolved_customer is None
+    assert result.resolved_query == query
+
+
 def test_technology_continuity_resolution(resolver):
     memory = ConversationMemory(
         active_customers=["Dropbox"],

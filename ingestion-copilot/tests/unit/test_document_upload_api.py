@@ -12,17 +12,102 @@ import hashlib
 import json
 import os
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
+from google.auth import jwt
+from google.auth.crypt import ES256Signer
 import pytest
 
 from app.app_utils.orphan_tracker import OrphanAssetRecord, OrphanAssetRegistry
 from app.fast_api_app import MAX_UPLOAD_SIZE_BYTES, app
+from common.database.review_router import get_spanner_database
 
 CLIENT = TestClient(app)
 VALID_PDF_BYTES = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"
 AUTHORIZED_SA = "ingestion-copilot-sa@xenon-broker-513704-s9.iam.gserviceaccount.com"
+
+
+@pytest.fixture
+def iap_headers(monkeypatch):
+    audience = "/projects/123/global/backendServices/456"
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    private_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    public_pem = private_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    signer = ES256Signer.from_string(private_pem, key_id="test-key")
+    now = int(time.time())
+    token = jwt.encode(signer, {
+        "aud": audience, "iss": "https://cloud.google.com/iap",
+        "sub": "accounts.google.com:test", "email": "uploader@example.com",
+        "iat": now, "exp": now + 60,
+    }).decode("ascii")
+    monkeypatch.setenv("IAP_AUDIENCE", audience)
+    monkeypatch.setenv("K_SERVICE", "staging-test")
+    monkeypatch.setattr(
+        "app.app_utils.security.fetch_iap_public_keys", lambda **kwargs: {"test-key": public_pem}
+    )
+    return {"X-Goog-IAP-JWT-Assertion": token}
+
+
+def test_review_portal_requires_verified_identity_and_document_admin(iap_headers):
+    database = MagicMock()
+    snapshot = database.snapshot.return_value.__enter__.return_value
+    snapshot.execute_sql.return_value = []
+    with patch.dict(app.dependency_overrides, {get_spanner_database: lambda: database}):
+        assert CLIENT.get("/api/v1/reviews/ui").status_code == 401
+        assert CLIENT.get("/api/v1/reviews/ui", headers=iap_headers).status_code == 403
+        snapshot.execute_sql.return_value = [("doc_1",)]
+        response = CLIENT.get("/api/v1/reviews/ui", headers=iap_headers)
+        assert response.status_code == 200
+        assert "Knowledge Review" in response.text
+        assert "script-src 'nonce-" in response.headers["content-security-policy"]
+        assert snapshot.execute_sql.call_args.kwargs["params"] == {
+            "principal_id": "google:uploader@example.com",
+            "permitted_levels": ["ADMIN"],
+        }
+
+
+def test_review_mutation_rejects_cross_origin_request(iap_headers):
+    response = CLIENT.post(
+        "/api/v1/reviews/cards/card_1/approve",
+        headers={**iap_headers, "Origin": "https://other.example.test"},
+        json={},
+    )
+    assert response.status_code == 403
+
+
+@patch("app.fast_api_app.EnrichmentOrchestrator")
+@patch("app.fast_api_app.storage.Client")
+@patch("app.fast_api_app.get_database")
+def test_status_verifies_owner_and_enrichment_checkpoint(get_db, storage, enricher, iap_headers):
+    from common.config import settings
+
+    endpoint = "/api/v1/documents/status?document_id=doc_" + "a" * 32
+    snapshot = get_db.return_value.snapshot.return_value.__enter__.return_value
+    blob = storage.return_value.bucket.return_value.get_blob.return_value
+    snapshot.execute_sql.return_value = [("DISCOVERED", f"gs://{settings.gcs_mumbai_bucket}/raw/test.pdf", False)]
+    blob.metadata = {"uploaded_by": "someone-else@example.com"}
+    assert CLIENT.get(endpoint, headers=iap_headers).status_code == 404
+    blob.metadata = {"uploaded_by": "uploader@example.com"}
+    assert CLIENT.get(endpoint, headers=iap_headers).json()["status"] == "DISCOVERED"
+
+    snapshot.execute_sql.return_value = [("ENRICHED", None, True)]
+    checkpoint = enricher.return_value.check_completion_checkpoint
+    checkpoint.return_value = (False, {})
+    assert CLIENT.get(endpoint, headers=iap_headers).json()["status"] == "FINALIZING"
+    checkpoint.return_value = (True, {"solution_cards_count": 1})
+    response = CLIENT.get(endpoint, headers=iap_headers)
+    assert response.json()["status"] == "ENRICHED"
+    assert response.json()["solution_cards_count"] == 1
+    assert response.headers["cache-control"] == "no-store"
 
 
 # ============================================================================
@@ -47,6 +132,64 @@ def test_upload_page_unauthenticated_returns_401():
         res = CLIENT.get("/upload")
         assert res.status_code == 401
         assert "Authentication required" in res.json()["detail"]
+
+
+@pytest.fixture
+def local_browser(monkeypatch):
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "local")
+    monkeypatch.setenv("ENABLE_LOCAL_TEST_AUTH", "true")
+    monkeypatch.setenv("LOCAL_TEST_BROWSER_EMAIL", "Local.Tester@example.com")
+    return TestClient(app, base_url="http://127.0.0.1:8011", client=("127.0.0.1", 50000))
+
+
+def test_local_browser_opens_upload_portal(local_browser):
+    root = local_browser.get("/", headers={"Sec-Fetch-Site": "none"}, follow_redirects=False)
+    assert root.status_code == 307
+    assert root.headers["location"] == "/upload"
+
+    upload = local_browser.get(root.headers["location"], headers={"Sec-Fetch-Site": "same-origin"})
+    assert upload.status_code == 200
+    assert "local.tester@example.com" in upload.text
+    assert upload.headers["cache-control"] == "no-store"
+
+
+def test_local_browser_upload_requires_same_origin(local_browser):
+    endpoint = "/api/v1/documents/upload"
+    file = {"file": ("test.txt", b"not a PDF", "text/plain")}
+    assert local_browser.post(endpoint, files=file).status_code == 401
+    assert local_browser.post(
+        endpoint, files=file, headers={"Origin": "http://127.0.0.1:8012"}
+    ).status_code == 401
+    response = local_browser.post(
+        endpoint, files=file, headers={"Origin": "http://127.0.0.1:8011", "Sec-Fetch-Site": "same-origin"}
+    )
+    assert response.status_code == 400
+    assert "Only PDF" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "external.example.com"},
+    {"Forwarded": "for=192.0.2.10"},
+    {"Sec-Fetch-Site": "cross-site"},
+])
+def test_local_browser_rejects_indirect_requests(local_browser, headers):
+    assert local_browser.get("/upload", headers=headers).status_code == 401
+
+
+def test_local_browser_identity_does_not_override_invalid_credentials(local_browser):
+    assert local_browser.get("/", headers={"X-Goog-IAP-JWT-Assertion": "invalid"}).status_code == 401
+    assert local_browser.get("/upload", headers={"X-Enterprise-Test-Principal": "invalid"}).status_code == 401
+
+
+def test_local_browser_identity_is_unavailable_to_remote_peers_and_in_production(local_browser, monkeypatch):
+    remote = TestClient(app, base_url="http://127.0.0.1:8011", client=("192.0.2.10", 50000))
+    assert remote.get("/upload").status_code == 401
+    assert local_browser.get("/api/v1/documents/reconcile").status_code == 401
+
+    monkeypatch.setenv("K_SERVICE", "ingestion-copilot")
+    assert local_browser.get("/").status_code == 401
+    assert local_browser.get("/upload").status_code == 401
 
 
 def test_upload_page_authenticated_success():
@@ -198,7 +341,8 @@ def test_upload_idempotency_existing_document(mock_get_db, auth_headers):
 
     expected_sha = hashlib.sha256(VALID_PDF_BYTES).hexdigest()
     expected_doc_id = f"doc_{expected_sha[:32]}"
-    mock_snapshot.execute_sql.return_value = [(expected_doc_id, "EXTRACTION_COMPLETED", "architecture.pdf")]
+    original_uri = "gs://example-bucket/raw/original.pdf"
+    mock_snapshot.execute_sql.return_value = [(expected_doc_id, "EXTRACTION_COMPLETED", "architecture.pdf", original_uri)]
 
     with patch.dict(os.environ, {"ENABLE_LOCAL_TEST_AUTH": "true"}):
         res = CLIENT.post(
@@ -211,15 +355,19 @@ def test_upload_idempotency_existing_document(mock_get_db, auth_headers):
         assert data["is_duplicate"] is True
         assert data["document_id"] == expected_doc_id
         assert data["status"] == "EXTRACTION_COMPLETED"
+        assert data["gcs_uri"] == original_uri
         assert "already uploaded" in data["message"]
 
 
 @patch("app.pubsub_worker.pubsub_v1.PublisherClient")
 @patch("app.fast_api_app.storage.Client")
 @patch("app.fast_api_app.get_database")
-def test_upload_success_pipeline(mock_get_db, mock_storage_cls, mock_pubsub_cls, auth_headers):
+def test_upload_success_pipeline(mock_get_db, mock_storage_cls, mock_pubsub_cls, iap_headers, monkeypatch):
     """Successful upload streams to GCS, records in Spanner, and publishes to Pub/Sub."""
     mock_db = MagicMock()
+    monkeypatch.setenv("UPLOAD_REVIEWER_EMAILS", "reviewer@example.com")
+    transaction = MagicMock()
+    mock_db.run_in_transaction.side_effect = lambda callback: callback(transaction)
     mock_get_db.return_value = mock_db
     mock_snapshot = MagicMock()
     mock_db.snapshot.return_value.__enter__.return_value = mock_snapshot
@@ -240,33 +388,78 @@ def test_upload_success_pipeline(mock_get_db, mock_storage_cls, mock_pubsub_cls,
     mock_future.result.return_value = "msg_123456789"
     mock_publisher.publish.return_value = mock_future
 
-    with patch.dict(os.environ, {"ENABLE_LOCAL_TEST_AUTH": "true"}):
-        res = CLIENT.post(
-            "/api/v1/documents/upload",
-            headers=auth_headers,
-            files={"file": ("enterprise_wp.pdf", VALID_PDF_BYTES, "application/pdf")},
-        )
-        assert res.status_code == 201
-        data = res.json()
+    res = CLIENT.post(
+        "/api/v1/documents/upload",
+        headers=iap_headers,
+        files={"file": ("enterprise_wp.pdf", VALID_PDF_BYTES, "application/pdf")},
+    )
+    assert res.status_code == 201
+    data = res.json()
 
-        expected_sha = hashlib.sha256(VALID_PDF_BYTES).hexdigest()
-        assert data["is_duplicate"] is False
-        assert data["document_id"] == f"doc_{expected_sha[:32]}"
-        assert data["status"] == "DISCOVERED"
-        assert data["file_name"] == "enterprise_wp.pdf"
-        assert data["pubsub_notified"] is True
-        assert data["pubsub_warning"] is None
+    expected_sha = hashlib.sha256(VALID_PDF_BYTES).hexdigest()
+    assert data["is_duplicate"] is False
+    assert data["document_id"] == f"doc_{expected_sha[:32]}"
+    assert data["status"] == "DISCOVERED"
+    assert data["file_name"] == "enterprise_wp.pdf"
+    assert data["pubsub_notified"] is True
+    assert data["pubsub_warning"] is None
 
-        # Verify GCS upload called
-        mock_blob.upload_from_string.assert_called_once_with(VALID_PDF_BYTES, content_type="application/pdf")
-        assert mock_blob.metadata["uploaded_by"] == "cloud_architect@example.com"
-        assert mock_blob.metadata["sha256"] == expected_sha
+    # Verify GCS upload called
+    mock_blob.upload_from_file.assert_called_once_with(
+        ANY, rewind=True, size=len(VALID_PDF_BYTES), content_type="application/pdf", if_generation_match=0,
+    )
+    assert mock_blob.metadata["uploaded_by"] == "uploader@example.com"
+    assert mock_blob.metadata["sha256"] == expected_sha
 
-        # Verify Spanner transaction called
-        mock_db.run_in_transaction.assert_called_once()
+    # Verify Spanner transaction called
+    mock_db.run_in_transaction.assert_called_once()
+    transaction.insert_or_update.assert_any_call(
+        table="DocumentAccess",
+        columns=["DocumentId", "PrincipalId", "AccessLevel"],
+        values=[[data["document_id"], "google:reviewer@example.com", "ADMIN"]],
+    )
 
-        # Verify Pub/Sub called
-        mock_publisher.publish.assert_called_once()
+    # Verify Pub/Sub called
+    mock_publisher.publish.assert_called_once()
+
+
+@patch("app.fast_api_app.publish_ingestion_event")
+@patch("app.fast_api_app.storage.Client")
+@patch("app.fast_api_app.get_database")
+def test_concurrent_registration_preserves_existing_document(mock_get_db, mock_storage, mock_publish, iap_headers):
+    db = mock_get_db.return_value
+    snapshot = db.snapshot.return_value.__enter__.return_value
+    snapshot.execute_sql.return_value = []
+    transaction = MagicMock()
+    stored_uri = "gs://example-bucket/raw/first.pdf"
+    document_id = "doc_" + hashlib.sha256(VALID_PDF_BYTES).hexdigest()[:32]
+    transaction.execute_sql.return_value = [(document_id, "ENRICHED", "first.pdf", stored_uri)]
+    db.run_in_transaction.side_effect = lambda callback: callback(transaction)
+
+    response = CLIENT.post(
+        "/api/v1/documents/upload", headers=iap_headers,
+        files={"file": ("second.pdf", VALID_PDF_BYTES, "application/pdf")},
+    )
+    assert response.status_code == 201
+    assert response.json()["is_duplicate"] is True
+    assert response.json()["status"] == "ENRICHED"
+    assert response.json()["gcs_uri"] == stored_uri
+    transaction.insert_or_update.assert_not_called()
+    mock_publish.assert_not_called()
+
+
+@patch("app.fast_api_app.storage.Client")
+@patch("app.fast_api_app.get_database")
+def test_upload_does_not_write_storage_when_registration_lookup_fails(mock_get_db, mock_storage, iap_headers):
+    snapshot = mock_get_db.return_value.snapshot.return_value.__enter__.return_value
+    snapshot.execute_sql.side_effect = RuntimeError("Spanner temporarily unavailable")
+
+    response = CLIENT.post(
+        "/api/v1/documents/upload", headers=iap_headers,
+        files={"file": ("test.pdf", VALID_PDF_BYTES, "application/pdf")},
+    )
+    assert response.status_code == 503
+    mock_storage.assert_not_called()
 
 
 @patch("app.pubsub_worker.pubsub_v1.PublisherClient")
@@ -275,6 +468,7 @@ def test_upload_success_pipeline(mock_get_db, mock_storage_cls, mock_pubsub_cls,
 def test_upload_pubsub_warning_marks_publish_failed(mock_get_db, mock_storage_cls, mock_pubsub_cls, auth_headers):
     """If Pub/Sub publishing fails after retries, document status in Spanner transitions to PUBLISH_FAILED."""
     mock_db = MagicMock()
+    mock_db.run_in_transaction.return_value = None
     mock_get_db.return_value = mock_db
     mock_snapshot = MagicMock()
     mock_db.snapshot.return_value.__enter__.return_value = mock_snapshot
@@ -321,7 +515,7 @@ def test_upload_gcs_failure_returns_502(mock_get_db, mock_storage_cls, auth_head
     mock_gcs_client.bucket.return_value = mock_bucket
     mock_blob = MagicMock()
     mock_bucket.blob.return_value = mock_blob
-    mock_blob.upload_from_string.side_effect = RuntimeError("GCS bucket write access denied")
+    mock_blob.upload_from_file.side_effect = RuntimeError("GCS bucket write access denied")
 
     with patch.dict(os.environ, {"ENABLE_LOCAL_TEST_AUTH": "true"}):
         res = CLIENT.post(
@@ -663,7 +857,7 @@ def test_pubsub_push_endpoint_enriched_invalid_checkpoint_triggers_recovery(
 @patch("app.fast_api_app.get_database")
 @patch("app.pubsub_worker.publish_ingestion_event")
 def test_reconcile_automatic_recovery_flow(mock_publish, mock_get_db, auth_headers):
-    """Reconciliation repairs already-extracted documents and republishes true un-ingested docs."""
+    """Reconciliation requeues both extracted and unprocessed documents without resetting status."""
     mock_db = MagicMock()
     mock_get_db.return_value = mock_db
     mock_snapshot = MagicMock()
@@ -687,11 +881,12 @@ def test_reconcile_automatic_recovery_flow(mock_publish, mock_get_db, auth_heade
         assert data["status"] == "SUCCESS"
         assert data["candidates_inspected"] == 2
         assert data["recovered_already_extracted"] == 1
-        assert data["republished_for_ingestion"] == 1
+        assert data["republished_for_ingestion"] == 2
         assert data["failed_republish"] == 0
 
-        # Verify Spanner update was executed for both documents
-        assert mock_db.run_in_transaction.call_count == 2
+        assert mock_publish.call_count == 2
+        assert mock_snapshot.execute_sql.call_args.kwargs["params"]["principal"] == "google:" + auth_headers["X-Enterprise-Test-Principal"]
+        mock_db.run_in_transaction.assert_not_called()
 
 
 def test_reconcile_documents_unauthenticated_returns_401():

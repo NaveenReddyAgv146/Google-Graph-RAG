@@ -26,11 +26,16 @@ logger = logging.getLogger("discovery_copilot.planning.context_resolver")
 
 # Pronoun and anaphora patterns
 CUSTOMER_PRONOUNS = [
-    r"\b(they|them|their|the customer|that customer|this customer|the client|that client|the company)\b",
+    r"\b(the customer|that customer|this customer|the client|that client|the company)\b",
 ]
 SOLUTION_PRONOUNS = [
-    r"\b(it|that solution|this solution|that architecture|this architecture|the architecture|the system|the platform)\b",
+    r"\b(it|that solution|this solution|that architecture|this architecture)\b",
 ]
+GENERIC_SOLUTION_REFERENCE = re.compile(r"\bthe (?:architecture|system|platform)\b")
+QUALIFIED_SUBJECT = re.compile(
+    r"\b(?:our|your|the)\s+(?:[\w-]+\s+){1,2}"
+    r"(?:gateway|pipeline|service|workflow|platform|system|architecture|application|project)\b"
+)
 TECHNOLOGY_PRONOUNS = [
     r"\b(that tech|that database|that engine|the database|the stack|the technology)\b",
 ]
@@ -115,7 +120,16 @@ class ContextResolver:
 
         # Step 3: Detect if the query contains anaphora / pronouns needing resolution
         has_cust_pronoun = any(re.search(pat, q_lower) for pat in CUSTOMER_PRONOUNS)
+        opening = re.split(r"[.!?]\s+", clean_query, maxsplit=1)[0]
+        personal_reference = re.search(r"\b(?:they|their)\b", opening, re.IGNORECASE)
+        if not personal_reference and len(clean_query.split()) <= 8:
+            personal_reference = re.search(r"\bthem\b", opening, re.IGNORECASE)
+        has_cust_pronoun = has_cust_pronoun or personal_reference is not None
         has_sol_pronoun = any(re.search(pat, q_lower) for pat in SOLUTION_PRONOUNS)
+        if GENERIC_SOLUTION_REFERENCE.search(q_lower) and not (
+            current_customers or current_techs or explicit_card_id or QUALIFIED_SUBJECT.search(q_lower)
+        ):
+            has_sol_pronoun = True
         has_tech_pronoun = any(re.search(pat, q_lower) for pat in TECHNOLOGY_PRONOUNS)
         has_evid_pronoun = any(re.search(pat, q_lower) for pat in EVIDENCE_PRONOUNS)
 
@@ -193,7 +207,14 @@ class ContextResolver:
         if resolved_customer and resolved_customer.lower() not in q_lower:
             # Replace pronouns or prepend customer name cleanly
             replaced = False
+            if personal_reference:
+                start, end = personal_reference.span()
+                customer = f"{resolved_customer}'s" if personal_reference.group().lower() == "their" else resolved_customer
+                augmented_query = f"{augmented_query[:start]}{customer}{augmented_query[end:]}"
+                replaced = True
             for pat in CUSTOMER_PRONOUNS:
+                if replaced:
+                    break
                 if re.search(pat, augmented_query, flags=re.IGNORECASE):
                     augmented_query = re.sub(
                         pat, resolved_customer, augmented_query, count=1, flags=re.IGNORECASE

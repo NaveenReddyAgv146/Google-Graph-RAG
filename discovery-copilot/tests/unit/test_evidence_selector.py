@@ -97,6 +97,26 @@ def test_cross_task_deduplication_by_card_id_and_chunk_id():
     assert "chunk_c1" in pack.chunks_by_id
 
 
+def test_top_candidate_from_each_search_survives_evidence_limit():
+    def card(card_id):
+        return {
+            "card_id": card_id,
+            "document_id": f"doc_{card_id}",
+            "verification_status": "APPROVED",
+        }
+
+    pack = EvidenceSelector().select_evidence(
+        query="Compare two independently requested examples",
+        intent=QueryIntent.COMPARISON,
+        subtask_results={
+            "first": {"solutions": [card("first"), card("first_runner_up")]},
+            "second": {"solutions": [card("second")]},
+        },
+        top_k=2,
+    )
+    assert [candidate.card_id for candidate in pack.cards] == ["first", "second"]
+
+
 def test_unapproved_cards_strictly_excluded():
     """Verify PENDING, DRAFT, REJECTED cards in tool outputs are strictly dropped."""
     selector = EvidenceSelector()
@@ -236,6 +256,13 @@ def test_customer_attribution_extraction():
                     "document_id": "doc_canva",
                     "citations": [{"chunk_id": "chk_2", "source_chunk_text": "text"}],
                 },
+                {
+                    "card_id": "card_3",
+                    "project_name": "Regional Merchant Onboarding Workflow",
+                    "verification_status": "APPROVED",
+                    "document_id": "doc_onboarding",
+                    "citations": [{"chunk_id": "chk_3", "source_chunk_text": "text"}],
+                },
             ],
         }
     }
@@ -249,6 +276,7 @@ def test_customer_attribution_extraction():
     c_map = {c.card_id: c.customer_name for c in pack.cards}
     assert c_map["card_1"] == "Uber"
     assert c_map["card_2"] == "Canva"
+    assert c_map["card_3"] == "Regional Merchant Onboarding Workflow"
 
 
 def test_empty_subtask_results_returns_empty_evidence_pack():

@@ -16,7 +16,6 @@ from app.planning.models import (
 )
 from app.planning.orchestrator import (
     PlanExecutionResult,
-    PlanExecutionTimeoutError,
     PlanOrchestrator,
     PlanValidationError,
 )
@@ -29,7 +28,6 @@ __all__ = [
     "EntityExtractor",
     "GetSolutionEvidenceDetailArgs",
     "PlanExecutionResult",
-    "PlanExecutionTimeoutError",
     "PlanOrchestrator",
     "PlanValidationError",
     "QueryIntent",

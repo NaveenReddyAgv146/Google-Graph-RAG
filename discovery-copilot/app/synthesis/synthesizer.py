@@ -10,16 +10,14 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from google.genai import types
 
 from common.config import settings
 from app.synthesis.models import (
-    ClaimType,
     EvidencePack,
-    EvidenceReference,
-    GroundedClaim,
     SynthesisResult,
 )
 
@@ -48,6 +46,45 @@ STRICT CONSTRAINTS (ZERO-HALLUCINATION POLICY):
    - Explicitly list these missing topics in `insufficient_evidence_notes` and `unsupported_aspects`.
 6. PROVENANCE INTEGRITY:
    - Use ONLY card_id, chunk_id, and document_id values that exist in the provided Evidence Pack. NEVER invent IDs.
+   - Keep identifiers in structured evidence fields. In the answer summary, cite the source filename and page or slide.
+7. QUERY RELEVANCE:
+   - Identify the requested subject, outcome, and mandatory constraints from the query. Similarity is only a retrieval signal.
+   - Set disposition to "insufficient_evidence" with no claims when no relevant answer can be supported.
+     If some requested parts have support, use "answer", provide those parts and identify the gap separately.
+     Independent mentions of two components do not establish a relationship. Only offer separate examples when
+     the user requests them, and keep them clearly separate.
+   - Set disposition to "needs_clarification" with no claims if multiple materially different interpretations are plausible
+     and the query does not resolve them.
+   - For a source lookup with a supported match, set disposition to "source_lookup" and emit one relevant verified fact
+     with its strongest supporting excerpt as the first reference. The application renders the authoritative source.
+   - Use "source_lookup" only when the user asks for a document, page, or slide. When the user asks to identify
+     a product, company, or other subject, including by providing a standalone description, use disposition
+     "answer" and answer_style "direct". Start the verified claim with the supported name and cite evidence
+     linking that subject to the description. Use "direct" for other short factual answers as well.
+   - Otherwise set disposition to "answer" and omit unrelated claims. Cite excerpts that explicitly support each
+     capability and relationship you assert. Do not infer access restrictions or invent source links.
+8. MULTI-STEP RELATIONSHIPS:
+   - For a request to trace a process, identify the requested handoffs and answer in process order.
+   - Emit a separate cited claim for each documented handoff, naming the sender, receiver, and what passes between them.
+   - Prefer explicit lineage excerpts over component summaries. Separate input, transport, and output wherever the
+     evidence describes them separately. Never infer an undocumented connection from shared terms or adjacent steps.
+   - If asked to identify gaps in a trace, provide the supported handoffs and record the missing steps in
+     insufficient_evidence_notes. Do not substitute stand-alone descriptions for missing handoffs.
+9. SALES DISCOVERY QUESTIONS:
+   - When asked for both an approved example and questions to ask a prospect, evaluate the example against
+     the source excerpts. A request for suggested questions is an advisory deliverable, not an evidence requirement.
+   - If the example is supported, put the requested number of open-ended questions in suggested_questions (up to five).
+     Tailor them to the user-provided situation. Do not state facts about the prospect, assume outcomes, or add
+     citations, URLs, or headings to the questions. Leave suggested_questions empty unless requested.
+10. SALES PRESENTATION AND CLAIM CHECKS:
+   - For a talk track or a sentence the user can safely say, set answer_style to "talk_track". Write the requested
+     number of concise, natural business-facing sentences as individual cited claims. Preserve proposal, pilot,
+     and measured-result language from the source. Do not imply that approval of a card means project deployment.
+   - When asked to compare, set answer_style to "comparison". Group claims by example and compare the requested
+     behavior or capability using the same dimension for each example. Do not add general company background.
+   - When asked whether evidence supports a target, treat the target as a question to verify. If unsupported, copy
+     only the relevant words from the user's request into unverified_request_excerpt and provide a safer cited
+     statement about what the named or closest case does support.
 """
 
 
@@ -99,17 +136,18 @@ class GroundedAnswerSynthesizer:
         user_prompt = f"User Query: {query}\n\n{evidence_context}"
 
         try:
-            client = self._get_client()
-            response = client.models.generate_content(
-                model=self._model_name,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYNTHESIS_SYSTEM_PROMPT,
-                    temperature=0.1,  # Low temperature for deterministic grounding
-                    response_mime_type="application/json",
-                    response_schema=SynthesisResult,
-                ),
-            )
+            client_context = nullcontext(self._genai_client) if self._genai_client is not None else self._get_client()
+            with client_context as client:
+                response = client.models.generate_content(
+                    model=self._model_name,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYNTHESIS_SYSTEM_PROMPT,
+                        temperature=0.1,  # Low temperature for deterministic grounding
+                        response_mime_type="application/json",
+                        response_schema=SynthesisResult,
+                    ),
+                )
 
             latency_ms = round((time.monotonic() - start_time) * 1000.0, 2)
 
@@ -124,12 +162,11 @@ class GroundedAnswerSynthesizer:
         except Exception as exc:
             logger.error("Synthesis failed with model '%s': %s", self._model_name, exc)
             latency_ms = round((time.monotonic() - start_time) * 1000.0, 2)
-            # Deterministic fallback synthesis using verified card content
-            return self._build_deterministic_fallback_synthesis(
-                query=query,
-                evidence_pack=evidence_pack,
+            return SynthesisResult(
+                summary="I couldn't verify an answer right now.",
+                disposition="insufficient_evidence",
+                insufficient_evidence_notes=["Answer synthesis is temporarily unavailable."],
                 latency_ms=latency_ms,
-                error_message=str(exc),
             )
 
     def _format_evidence_context(self, evidence_pack: EvidencePack) -> str:
@@ -166,69 +203,10 @@ class GroundedAnswerSynthesizer:
 
         return "\n".join(sections)
 
-    def _build_deterministic_fallback_synthesis(
-        self,
-        query: str,
-        evidence_pack: EvidencePack,
-        latency_ms: float,
-        error_message: str,
-    ) -> SynthesisResult:
-        """Constructs a deterministic, citation-verified fallback when model API fails."""
-        claims: list[GroundedClaim] = []
-        summary_lines: list[str] = [
-            f"Architectural findings for query '{query}' compiled from verified customer solutions:",
-            "",
-        ]
-
-        for card in evidence_pack.cards:
-            summary_lines.append(f"### {card.customer_name} — {card.project_name}")
-            if card.implemented_solution:
-                summary_lines.append(f"**Implemented Solution:** {card.implemented_solution}")
-            if card.outcome:
-                summary_lines.append(f"**Outcome:** {card.outcome}")
-
-            # Create grounded claim for first chunk
-            if card.evidence_chunks:
-                first_chunk = card.evidence_chunks[0]
-                first_quote = first_chunk.text_content[:120].strip()
-                if first_quote:
-                    claims.append(
-                        GroundedClaim(
-                            statement=f"{card.customer_name} implemented {card.project_name}.",
-                            claim_type=ClaimType.VERIFIED_FACT,
-                            customer_name=card.customer_name,
-                            card_id=card.card_id,
-                            document_id=card.document_id,
-                            evidence_refs=[
-                                EvidenceReference(
-                                    card_id=card.card_id,
-                                    chunk_id=first_chunk.chunk_id,
-                                    document_id=card.document_id,
-                                    customer_name=card.customer_name,
-                                    document_name=card.document_name,
-                                    page_number=first_chunk.page_number,
-                                    slide_number=first_chunk.slide_number,
-                                    exact_source_quote=first_quote,
-                                )
-                            ],
-                        )
-                    )
-            summary_lines.append("")
-
-        return SynthesisResult(
-            summary="\n".join(summary_lines).strip(),
-            claims=claims,
-            insufficient_evidence_notes=[
-                f"Model generation encountered transient failure ({error_message}); assembled from verified records."
-            ],
-            unsupported_aspects=[],
-            latency_ms=latency_ms,
-        )
-
     def _get_client(self) -> Any:
         """Initializes or returns genai Client."""
-        if self._genai_client is not None:
-            return self._genai_client
         from google import genai
-        return genai.Client()
+        return genai.Client(
+            vertexai=True, project=settings.project_id, location=settings.reasoning_location,
+        )
 

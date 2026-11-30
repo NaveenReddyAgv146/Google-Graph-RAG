@@ -110,9 +110,25 @@ class SynthesisResult(BaseModel):
     """Raw structured model synthesis prior to citation validation."""
 
     summary: str = Field(..., description="Comprehensive answer synthesized from verified claims")
+    disposition: Literal["answer", "source_lookup", "needs_clarification", "insufficient_evidence"] = Field(
+        default="answer",
+        description="Whether the approved evidence answers the request, identifies its source, or leaves it unresolved.",
+    )
+    answer_style: Literal["standard", "direct", "talk_track", "comparison"] = Field(
+        default="standard",
+        description="Presentation style appropriate for the user's request.",
+    )
+    unverified_request_excerpt: str | None = Field(
+        default=None,
+        description="Exact short span of the user's request identifying a requested result the sources do not establish.",
+    )
     claims: list[GroundedClaim] = Field(
         default_factory=list,
         description="List of discrete claims extracted during synthesis",
+    )
+    suggested_questions: list[str] = Field(
+        default_factory=list,
+        description="Customer discovery questions only when requested, without factual assertions or citations.",
     )
     insufficient_evidence_notes: list[str] = Field(
         default_factory=list,
@@ -156,6 +172,7 @@ class ValidatedSynthesisResponse(BaseModel):
     is_valid: bool = Field(..., description="True if response meets 100% precision and fidelity criteria")
     summary: str = Field(..., description="Final answer text built exclusively from validated claims")
     validated_claims: list[GroundedClaim] = Field(default_factory=list)
+    suggested_questions: list[str] = Field(default_factory=list)
     rejected_claims: list[ClaimValidationDetail] = Field(default_factory=list)
     insufficient_evidence_notes: list[str] = Field(default_factory=list)
     unsupported_aspects: list[str] = Field(default_factory=list)

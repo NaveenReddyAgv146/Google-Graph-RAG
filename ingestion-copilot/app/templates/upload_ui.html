@@ -354,6 +354,10 @@
     }
     .copy-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.2); }
 
+    /* File Queue */
+    #fileQueue { margin-top: 1.25rem; }
+    #queueItems .queue-row { display: flex; align-items: center; gap: 0.75rem; padding: 0.6rem 0.85rem; background: rgba(15,23,42,0.5); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 0.4rem; font-size: 0.875rem; }
+
     /* Footer */
     footer {
       text-align: center;
@@ -382,10 +386,11 @@
 
   <main>
     <div class="card">
-      <h2 class="card-title">Upload Knowledge Document</h2>
+      <h2 class="card-title">Upload Knowledge Documents</h2>
       <p class="card-subtitle">
         Securely submit enterprise PDF documents for automated chunking, entity extraction,
         and knowledge graph indexing. Files are deterministically fingerprinted using SHA-256.
+        Select multiple files to batch-upload them one by one.
       </p>
 
       <!-- Drag & Drop Zone -->
@@ -393,21 +398,17 @@
         <svg viewBox="0 0 24 24">
           <path d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
         </svg>
-        <div class="dropzone-prompt">Drag & drop your PDF file here, or click to browse</div>
-        <div class="dropzone-subtext">PDF documents only &bull; Maximum file size: 50 MB</div>
-        <input type="file" id="fileInput" class="file-input" accept="application/pdf, .pdf" />
+        <div class="dropzone-prompt">Drag & drop PDF files here, or click to browse (multiple supported)</div>
+        <div class="dropzone-subtext">PDF documents only &bull; Max 50 MB per file</div>
+        <input type="file" id="fileInput" class="file-input" accept="application/pdf, .pdf" multiple />
       </div>
 
-      <!-- File Preview -->
-      <div class="file-preview" id="filePreview">
-        <div class="file-info">
-          <span class="file-icon">&#128196;</span>
-          <div class="file-details">
-            <div class="file-name" id="previewName">filename.pdf</div>
-            <div class="file-size" id="previewSize">0 MB</div>
-          </div>
+      <!-- File Queue List -->
+      <div id="fileQueue" style="margin-top:1.25rem; display:none;">
+        <div style="font-size:0.8rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:var(--text-muted); margin-bottom:0.5rem;">
+          Selected Files (<span id="queueCount">0</span>)
         </div>
-        <button type="button" class="remove-file-btn" id="removeFileBtn" title="Remove selected file">Remove</button>
+        <div id="queueItems"></div>
       </div>
 
       <!-- Progress Bar -->
@@ -429,6 +430,8 @@
         </div>
         <div id="resultMessage" style="font-size: 0.9rem; margin-bottom: 0.75rem;"></div>
         <div class="result-details" id="resultDetails"></div>
+        <p id="ingestionProgress" role="status" hidden></p>
+        <button type="button" class="copy-btn" id="checkStatusBtn" hidden>Check ingestion status</button>
       </div>
 
       <!-- Actions -->
@@ -446,249 +449,239 @@
 
   <script>
     (function () {
-      const MAX_SIZE_BYTES = 50 * 1024 * 1024; // 50MB
-      let selectedFile = null;
+      const MAX_SIZE_BYTES = 50 * 1024 * 1024;
+      let fileQueue = []; // {file, status:'pending'|'uploading'|'done'|'error', rowEl}
+      let isUploading = false;
 
-      const dropzone = document.getElementById("dropzone");
-      const fileInput = document.getElementById("fileInput");
-      const filePreview = document.getElementById("filePreview");
-      const previewName = document.getElementById("previewName");
-      const previewSize = document.getElementById("previewSize");
-      const removeFileBtn = document.getElementById("removeFileBtn");
-      const uploadBtn = document.getElementById("uploadBtn");
+      const dropzone   = document.getElementById("dropzone");
+      const fileInput  = document.getElementById("fileInput");
+      const uploadBtn  = document.getElementById("uploadBtn");
+      const fileQueueEl = document.getElementById("fileQueue");
+      const queueItems  = document.getElementById("queueItems");
+      const queueCount  = document.getElementById("queueCount");
       const progressSection = document.getElementById("progressSection");
-      const progressFill = document.getElementById("progressFill");
+      const progressFill    = document.getElementById("progressFill");
       const progressPercent = document.getElementById("progressPercent");
-      const progressStatus = document.getElementById("progressStatus");
-      const resultCard = document.getElementById("resultCard");
-      const resultHeader = document.getElementById("resultHeader");
-      const resultIcon = document.getElementById("resultIcon");
-      const resultTitle = document.getElementById("resultTitle");
-      const resultMessage = document.getElementById("resultMessage");
-      const resultDetails = document.getElementById("resultDetails");
+      const progressStatus  = document.getElementById("progressStatus");
+      const resultCard   = document.getElementById("resultCard");
+      const resultTitle  = document.getElementById("resultTitle");
+      const resultIcon   = document.getElementById("resultIcon");
+      const resultMessage= document.getElementById("resultMessage");
+      const resultDetails= document.getElementById("resultDetails");
+      const ingestionProgress = document.getElementById("ingestionProgress");
+      const checkStatusBtn    = document.getElementById("checkStatusBtn");
+      let trackedUpload = null;
+      let statusTimer;
+      let checkingStatuses = false;
 
-      function formatBytes(bytes) {
-        if (bytes === 0) return "0 Bytes";
-        const k = 1024;
-        const sizes = ["Bytes", "KB", "MB", "GB"];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+      function formatBytes(b) {
+        if (!b) return "0 B";
+        const sizes = ["B","KB","MB","GB"], i = Math.floor(Math.log(b)/Math.log(1024));
+        return (b/Math.pow(1024,i)).toFixed(1) + " " + sizes[i];
       }
 
       function clearResult() {
-        resultCard.className = "result-card";
-        resultCard.style.display = "none";
-        resultMessage.textContent = "";
-        resultDetails.innerHTML = "";
+        trackedUpload = null;
+        ingestionProgress.hidden = true; checkStatusBtn.hidden = true;
+        resultCard.className = "result-card"; resultCard.style.display = "none";
+        resultMessage.textContent = ""; resultDetails.replaceChildren();
       }
 
       function showResult(type, title, message, detailsObj) {
         resultCard.className = "result-card active " + type;
         resultTitle.textContent = title;
-        resultIcon.innerHTML = type === "success" ? "&#10003;" : (type === "duplicate" ? "&#9888;" : "&#10007;");
+        resultIcon.textContent = type === "success" ? "✓" : (type === "duplicate" ? "⚠" : "✗");
         resultMessage.textContent = message;
-        resultDetails.innerHTML = "";
-
+        resultDetails.replaceChildren();
         if (detailsObj) {
-          for (const [key, val] of Object.entries(detailsObj)) {
-            const labelEl = document.createElement("div");
-            labelEl.className = "result-label";
-            labelEl.textContent = key;
-
-            const valEl = document.createElement("div");
-            valEl.className = "result-value";
-            if (typeof val === "object" && val.isHtml) {
-              valEl.innerHTML = val.content;
-            } else {
-              valEl.textContent = val;
-            }
-
-            resultDetails.appendChild(labelEl);
-            resultDetails.appendChild(valEl);
+          for (const [k, v] of Object.entries(detailsObj)) {
+            const lEl = document.createElement("div"); lEl.className="result-label"; lEl.textContent=k;
+            const vEl = document.createElement("div"); vEl.className="result-value";
+            (v instanceof Node) ? vEl.append(v) : vEl.textContent=v;
+            resultDetails.appendChild(lEl); resultDetails.appendChild(vEl);
           }
         }
       }
 
-      function handleFileSelection(file) {
-        clearResult();
-
-        if (!file) return;
-
-        // Validation 1: Extension check
-        if (!file.name.toLowerCase().endsWith(".pdf")) {
-          showResult("error", "Invalid File Extension", "Only PDF documents (.pdf) are supported for ingestion.", null);
-          resetFile();
-          return;
+      async function checkStatus(entry) {
+        try {
+          const r = await fetch("/api/v1/documents/status?" + new URLSearchParams({document_id: entry.documentId}),
+            {cache: "no-store", signal: AbortSignal.timeout(15000)});
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const result = await r.json();
+          entry.ingestionStatus = result.status;
+          if (result.status === "ENRICHED") {
+            const count = result.solution_cards_count;
+            entry.ingestionMessage = count > 0
+              ? `Ingestion complete. Solution cards available: ${count}.`
+              : "Ingestion complete. No grounded solution cards were generated.";
+          } else {
+            entry.ingestionMessage = result.status === "BATCH_REQUIRED"
+              ? "Batch processing required" : result.status.replaceAll("_", " ");
+          }
+        } catch (err) {
+          entry.ingestionMessage = "Status unavailable: " + err.message;
         }
-
-        // Validation 2: Empty file
-        if (file.size === 0) {
-          showResult("error", "Empty File", "The selected file is empty (0 bytes).", null);
-          resetFile();
-          return;
-        }
-
-        // Validation 3: Size check
-        if (file.size > MAX_SIZE_BYTES) {
-          showResult(
-            "error",
-            "File Exceeds Size Limit",
-            `File size (${formatBytes(file.size)}) exceeds maximum allowed limit of 50 MB.`,
-            null
-          );
-          resetFile();
-          return;
-        }
-
-        selectedFile = file;
-        previewName.textContent = file.name;
-        previewSize.textContent = formatBytes(file.size);
-        filePreview.classList.add("active");
-        uploadBtn.disabled = false;
+        if (entry.statusEl) entry.statusEl.textContent = entry.ingestionMessage;
+        if (trackedUpload === entry) ingestionProgress.textContent = entry.ingestionMessage;
       }
 
-      function resetFile() {
-        selectedFile = null;
-        fileInput.value = "";
-        filePreview.classList.remove("active");
-        uploadBtn.disabled = true;
+      function needsPolling(entry) {
+        return entry.documentId && Date.now() < entry.pollUntil &&
+          !["ENRICHED", "BATCH_REQUIRED", "PUBLISH_FAILED"].includes(entry.ingestionStatus);
       }
 
-      // Drag & Drop event handlers
-      ["dragenter", "dragover"].forEach(eventName => {
-        dropzone.addEventListener(eventName, e => {
-          e.preventDefault();
-          e.stopPropagation();
-          dropzone.classList.add("dragover");
-        });
-      });
-
-      ["dragleave", "drop"].forEach(eventName => {
-        dropzone.addEventListener(eventName, e => {
-          e.preventDefault();
-          e.stopPropagation();
-          dropzone.classList.remove("dragover");
-        });
-      });
-
-      dropzone.addEventListener("drop", e => {
-        const dt = e.dataTransfer;
-        if (dt && dt.files && dt.files.length > 0) {
-          handleFileSelection(dt.files[0]);
+      async function refreshStatuses(manual = false) {
+        if (checkingStatuses) return;
+        clearTimeout(statusTimer);
+        checkingStatuses = true;
+        checkStatusBtn.disabled = true;
+        try {
+          const entries = fileQueue.filter(entry => manual ? entry.documentId : needsPolling(entry));
+          for (let index = 0; index < entries.length; index += 3) {
+            await Promise.all(entries.slice(index, index + 3).map(checkStatus));
+          }
+        } finally {
+          checkingStatuses = false;
+          checkStatusBtn.disabled = false;
+          if (fileQueue.some(needsPolling)) statusTimer = setTimeout(refreshStatuses, 5000);
         }
-      });
+      }
 
+      checkStatusBtn.addEventListener("click", () => refreshStatuses(true));
+
+      function renderQueueRow(entry, index) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;gap:0.75rem;padding:0.6rem 0.85rem;background:rgba(15,23,42,0.5);border:1px solid var(--border);border-radius:6px;margin-bottom:0.4rem;font-size:0.875rem;";
+        const icon = document.createElement("span"); icon.textContent = "📄"; icon.style.fontSize="1.1rem";
+        const info = document.createElement("div"); info.style.cssText="flex:1;overflow:hidden;";
+        const name = document.createElement("div"); name.style.cssText="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+        name.textContent = entry.file.name;
+        const size = document.createElement("div"); size.style.cssText="font-size:0.75rem;color:var(--text-muted);";
+        size.textContent = formatBytes(entry.file.size);
+        info.append(name, size);
+        entry.statusEl = document.createElement("div");
+        entry.statusEl.className = size.className;
+        entry.statusEl.textContent = entry.ingestionMessage || "";
+        info.append(entry.statusEl);
+        const badge = document.createElement("span");
+        badge.style.cssText="padding:0.15rem 0.5rem;border-radius:4px;font-size:0.7rem;font-weight:700;text-transform:uppercase;";
+        entry.badgeEl = badge; updateBadge(entry);
+        const removeBtn = document.createElement("button");
+        removeBtn.type="button"; removeBtn.textContent="✕"; removeBtn.title="Remove";
+        removeBtn.style.cssText="background:transparent;border:none;color:var(--text-muted);cursor:pointer;font-size:1rem;padding:0.1rem 0.3rem;border-radius:4px;";
+        removeBtn.addEventListener("click", () => { fileQueue.splice(index, 1); refreshQueue(); });
+        row.append(icon, info, badge, removeBtn);
+        entry.rowEl = row;
+        return row;
+      }
+
+      function updateBadge(entry) {
+        const b = entry.badgeEl;
+        const styles = {
+          pending:   "background:rgba(148,163,184,0.2);color:#94a3b8;",
+          uploading: "background:rgba(56,189,248,0.2);color:#38bdf8;",
+          done:      "background:rgba(34,197,94,0.2);color:#22c55e;",
+          error:     "background:rgba(239,68,68,0.2);color:#ef4444;",
+          duplicate: "background:rgba(245,158,11,0.2);color:#f59e0b;"
+        };
+        b.style.cssText = (styles[entry.status] || styles.pending) + "padding:0.15rem 0.5rem;border-radius:4px;font-size:0.7rem;font-weight:700;text-transform:uppercase;";
+        b.textContent = entry.status === "uploading" ? "⏳ uploading" : entry.status;
+      }
+
+      function refreshQueue() {
+        queueItems.replaceChildren();
+        fileQueue.forEach((entry, i) => queueItems.append(renderQueueRow(entry, i)));
+        queueCount.textContent = fileQueue.length;
+        fileQueueEl.style.display = fileQueue.length ? "block" : "none";
+        uploadBtn.disabled = !fileQueue.some(e => e.status === "pending") || isUploading;
+      }
+
+      function validateAndQueue(files) {
+        let added = 0;
+        for (const file of files) {
+          if (!file.name.toLowerCase().endsWith(".pdf")) {
+            showResult("error", "Invalid File", `"${file.name}" is not a PDF.`, null); continue;
+          }
+          if (file.size === 0) { showResult("error", "Empty File", `"${file.name}" is empty.`, null); continue; }
+          if (file.size > MAX_SIZE_BYTES) { showResult("error","File Too Large", `"${file.name}" exceeds 50 MB.`, null); continue; }
+          fileQueue.push({file, status:"pending", badgeEl:null, rowEl:null});
+          added++;
+        }
+        if (added) clearResult();
+        refreshQueue();
+      }
+
+      // Drag & drop
+      ["dragenter","dragover"].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); dropzone.classList.add("dragover"); }));
+      ["dragleave","drop"].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); dropzone.classList.remove("dragover"); }));
+      dropzone.addEventListener("drop", e => { if (e.dataTransfer?.files?.length) validateAndQueue(Array.from(e.dataTransfer.files)); });
       dropzone.addEventListener("click", () => fileInput.click());
-      dropzone.addEventListener("keydown", e => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          fileInput.click();
-        }
-      });
+      dropzone.addEventListener("keydown", e => { if (e.key==="Enter"||e.key===" ") { e.preventDefault(); fileInput.click(); } });
+      fileInput.addEventListener("change", e => { if (e.target.files?.length) { validateAndQueue(Array.from(e.target.files)); fileInput.value=""; } });
 
-      fileInput.addEventListener("change", e => {
-        if (e.target.files && e.target.files.length > 0) {
-          handleFileSelection(e.target.files[0]);
-        }
-      });
-
-      removeFileBtn.addEventListener("click", () => {
-        resetFile();
-        clearResult();
-      });
-
-      // Upload Handler
-      uploadBtn.addEventListener("click", () => {
-        if (!selectedFile) return;
-
-        clearResult();
-        uploadBtn.disabled = true;
-        removeFileBtn.disabled = true;
+      // Sequential batch upload
+      async function uploadNext() {
+        const entry = fileQueue.find(e => e.status === "pending");
+        if (!entry) { isUploading = false; uploadBtn.disabled = false; progressSection.classList.remove("active"); return; }
+        isUploading = true; uploadBtn.disabled = true;
+        entry.status = "uploading"; updateBadge(entry);
         progressSection.classList.add("active");
-        progressFill.style.width = "0%";
-        progressPercent.textContent = "0%";
-        progressStatus.textContent = "Uploading document...";
+        progressFill.style.width = "0%"; progressPercent.textContent = "0%";
+        progressStatus.textContent = `Uploading ${entry.file.name}...`;
 
         const formData = new FormData();
-        formData.append("file", selectedFile);
-
+        formData.append("file", entry.file);
         const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/v1/documents/upload", true);
-
-        // Upload progress
+        xhr.timeout = 180000;
         xhr.upload.onprogress = e => {
           if (e.lengthComputable) {
-            const percent = Math.round((e.loaded / e.total) * 100);
-            progressFill.style.width = percent + "%";
-            progressPercent.textContent = percent + "%";
-            if (percent >= 100) {
-              progressStatus.textContent = "Processing and indexing document...";
-            }
+            const p = Math.round(e.loaded/e.total*100);
+            progressFill.style.width = p + "%"; progressPercent.textContent = p + "%";
+            if (p >= 100) progressStatus.textContent = "Processing " + entry.file.name + "...";
           }
         };
-
         xhr.onload = () => {
-          progressSection.classList.remove("active");
-          uploadBtn.disabled = false;
-          removeFileBtn.disabled = false;
-
-          let responseData = null;
-          try {
-            responseData = JSON.parse(xhr.responseText);
-          } catch (e) {
-            responseData = { detail: xhr.responseText || `HTTP status ${xhr.status}` };
-          }
-
+          let data;
+          try { data = JSON.parse(xhr.responseText); } catch { data = {detail: xhr.responseText || "HTTP "+xhr.status}; }
           if (xhr.status === 201) {
-            const isDuplicate = !!responseData.is_duplicate;
-            const docId = responseData.document_id || "Unknown";
-            const details = {
-              "Document ID": {
-                isHtml: true,
-                content: `<span>${docId}</span> <button class="copy-btn" onclick="navigator.clipboard.writeText('${docId}')">Copy</button>`
-              },
-              "File Name": responseData.file_name || selectedFile.name,
-              "Storage URI": responseData.gcs_uri || "N/A",
-              "File Size": formatBytes(responseData.size_bytes || selectedFile.size),
-              "Ingestion Status": {
-                isHtml: true,
-                content: `<span class="badge ${isDuplicate ? 'badge-warning' : 'badge-success'}">${responseData.status || 'DISCOVERED'}</span>`
-              },
-              "Pub/Sub Queue": responseData.pubsub_notified ? "Delivered to topic" : "Warning: " + (responseData.pubsub_warning || "Pending reconciliation")
-            };
-
-            if (isDuplicate) {
-              showResult(
-                "duplicate",
-                "Document Already Registered",
-                responseData.message || "This exact document has already been uploaded and registered.",
-                details
-              );
-            } else {
-              showResult(
-                "success",
-                "Document Uploaded & Queued Successfully",
-                responseData.message || "Document successfully uploaded to GCS and queued for ingestion.",
-                details
-              );
+            const isDup = !!data.is_duplicate;
+            entry.status = isDup ? "duplicate" : "done"; updateBadge(entry);
+            const docId = data.document_id;
+            const labelEl = document.createElement("span"); labelEl.textContent = (docId||"Unknown")+" ";
+            if (docId) { const cp=document.createElement("button"); cp.type="button"; cp.className="copy-btn"; cp.textContent="Copy"; cp.addEventListener("click",()=>navigator.clipboard.writeText(docId)); labelEl.append(cp); }
+            showResult(isDup?"duplicate":"success",
+              isDup ? "Already Registered" : "Uploaded ✓",
+              data.message || entry.file.name,
+              {"Document ID":labelEl, "File":data.file_name||entry.file.name, "GCS URI":data.gcs_uri||"N/A",
+               "Size":formatBytes(data.size_bytes||entry.file.size), "Status":data.status||"DISCOVERED"});
+            if (docId) {
+              entry.documentId = docId;
+              entry.pollUntil = Date.now() + 180000;
+              entry.ingestionMessage = data.status || "Awaiting worker";
+              entry.statusEl.textContent = entry.ingestionMessage;
+              trackedUpload = entry;
+              ingestionProgress.hidden = false;
+              ingestionProgress.textContent = entry.ingestionMessage;
+              checkStatusBtn.hidden = false;
+              refreshStatuses();
             }
-            resetFile();
           } else {
-            // Error response
-            const errorMsg = responseData.detail || `Upload failed with status code ${xhr.status}`;
-            showResult("error", `Upload Failed (HTTP ${xhr.status})`, errorMsg, null);
+            entry.status = "error"; updateBadge(entry);
+            showResult("error", `Upload Failed (${xhr.status})`, data.detail || "Unknown error", null);
           }
+          uploadNext(); // continue queue
         };
-
-        xhr.onerror = () => {
-          progressSection.classList.remove("active");
-          uploadBtn.disabled = false;
-          removeFileBtn.disabled = false;
-          showResult("error", "Network Error", "Unable to connect to the ingestion server. Please check your connection and try again.", null);
+        xhr.onerror = xhr.ontimeout = () => {
+          entry.status = "error"; updateBadge(entry);
+          showResult("error","Network Error","Cannot reach ingestion server.",null);
+          uploadNext();
         };
-
         xhr.send(formData);
-      });
+      }
+
+      uploadBtn.addEventListener("click", () => { if (!isUploading && fileQueue.some(e=>e.status==="pending")) uploadNext(); });
     })();
   </script>
 </body>

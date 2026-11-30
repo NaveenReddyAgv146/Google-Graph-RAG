@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import httpx
 
 from gateway.app.config import settings
-from gateway.app.key_manager import key_manager
+from gateway.app.key_manager import KeyManager, key_manager
 from gateway.app.main import app
 from gateway.app.token_introspector import TokenIntrospectionError, TokenIntrospector
 
@@ -15,6 +15,17 @@ from gateway.app.token_introspector import TokenIntrospectionError, TokenIntrosp
 @pytest.fixture
 def client():
     return TestClient(app)
+
+
+@pytest.mark.parametrize("pem", [None, "invalid-pem"])
+def test_production_requires_configured_signing_key(monkeypatch, pem):
+    monkeypatch.setenv("K_SERVICE", "gateway")
+    if pem is None:
+        monkeypatch.delenv("GATEWAY_PRIVATE_KEY_PEM", raising=False)
+    else:
+        monkeypatch.setenv("GATEWAY_PRIVATE_KEY_PEM", pem)
+    with pytest.raises(RuntimeError, match="GATEWAY_PRIVATE_KEY_PEM"):
+        KeyManager()
 
 
 def _make_valid_google_tokeninfo(
@@ -51,8 +62,16 @@ def _make_valid_google_userinfo(
 
 
 # ============================================================================
-# 1. HEALTH & JWKS ENDPOINTS
+# 1. PUBLIC ENDPOINTS
 # ============================================================================
+
+
+def test_gateway_home_redirects_to_docs(client):
+    response = client.get("/", follow_redirects=False)
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "/docs"
+    assert client.get(response.headers["location"]).status_code == 200
 
 
 def test_gateway_health(client):
@@ -312,8 +331,21 @@ def test_missing_authorization_header_rejected_401(client):
     assert "Missing or malformed Authorization Bearer header" in res.json()["detail"]
 
 
+@pytest.mark.parametrize("path", ["/v1/message:stream", "/api/reasoning_engine"])
+@pytest.mark.parametrize("body", ["{", "[]", "null"])
+def test_gateway_rejects_invalid_json_payload(client, path, body):
+    response = client.post(
+        path,
+        content=body,
+        headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+    )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Expected a JSON object."}
+
+
 @pytest.mark.asyncio
-async def test_valid_user_request_forwards_assertion():
+@pytest.mark.parametrize(("upstream_status", "content_type"), [(200, "text/event-stream"), (403, "application/json")])
+async def test_valid_user_request_forwards_assertion(upstream_status, content_type):
     mock_introspector = MagicMock()
     mock_introspector.introspect = AsyncMock(
         return_value={
@@ -326,9 +358,16 @@ async def test_valid_user_request_forwards_assertion():
     )
 
     mock_backend_client = MagicMock()
+    from contextlib import asynccontextmanager
+    import httpx
+
+    @asynccontextmanager
     async def mock_stream(*args, **kwargs):
-        yield b'{"chunk": 1}\n'
-        yield b'{"chunk": 2}\n'
+        assert kwargs["gateway_assertion"]
+        yield httpx.Response(
+            upstream_status, headers={"Content-Type": content_type},
+            content=b'{"chunk": 1}\n{"chunk": 2}\n',
+        )
 
     mock_backend_client.forward_streaming_request = mock_stream
 
@@ -338,10 +377,11 @@ async def test_valid_user_request_forwards_assertion():
     test_c = TestClient(app)
     response = test_c.post(
         "/v1/message:stream",
-        headers={"Authorization": "Bearer ya29.mock_valid_token"},
+        headers={"Authorization": f"Bearer ya29.mock_valid_token_{upstream_status}"},
         json={"message": "Discover architecture"},
     )
-    assert response.status_code == 200
+    assert response.status_code == upstream_status
+    assert response.headers["content-type"].split(";")[0] == content_type
     content = response.text
     assert '{"chunk": 1}' in content
     assert '{"chunk": 2}' in content
@@ -371,3 +411,42 @@ async def test_key_rotation_updates_kid_and_verification():
     from google.auth import jwt as google_jwt
     header = google_jwt.decode_header(token)
     assert header["kid"] == new_kid
+
+
+@pytest.mark.parametrize(("enabled", "email", "verified", "correct_client", "allowed"), [
+    (True, "aiagent.testing125@gmail.com", True, True, True),
+    (False, "aiagent.testing125@gmail.com", True, True, False),
+    (True, "aiagent.testing125+other@gmail.com", True, True, False),
+    (True, "aiagent.testing125@gmail.com", False, True, False),
+    (True, "aiagent.testing125@gmail.com", True, False, False),
+])
+def test_pilot_reviewer_exception(monkeypatch, enabled, email, verified, correct_client, allowed):
+    client_id = "291679685305-9g35jq94gdcpf4cf0n2a679u562o09h4.apps.googleusercontent.com"
+    monkeypatch.setattr(settings, "enable_gemini_pilot_reviewer", enabled)
+    monkeypatch.setattr(settings, "expected_oauth_client_id", client_id)
+    monkeypatch.setattr(settings, "required_workspace_domain", "enterprise.com")
+    token = _make_valid_google_tokeninfo(issued_to=client_id if correct_client else "other-client")
+    profile = _make_valid_google_userinfo(email=email, hd="")
+    profile["email_verified"] = verified
+    introspector = TokenIntrospector()
+    if allowed:
+        assert introspector.validate_token_and_user_data(token, profile)["email"] == email
+    else:
+        with pytest.raises(TokenIntrospectionError) as exc:
+            introspector.validate_token_and_user_data(token, profile)
+        assert exc.value.status_code == 403
+
+
+def test_pilot_a2a_requires_bearer_and_valid_message(client, monkeypatch):
+    monkeypatch.setattr(settings, "enable_gemini_pilot_reviewer", True)
+    path = "/pilot/a2a/discovery"
+    assert client.post(path, json={}).status_code == 401
+    headers = {"Authorization": "Bearer test-token"}
+    assert client.post(path, json={}, headers=headers).status_code == 400
+    body = {"jsonrpc": "2.0", "method": "message/send", "params": {"message": {}}}
+    assert client.post(path, json=body, headers=headers).status_code == 400
+
+
+def test_pilot_a2a_is_unavailable_when_disabled(client, monkeypatch):
+    monkeypatch.setattr(settings, "enable_gemini_pilot_reviewer", False)
+    assert client.post("/pilot/a2a/discovery", json={}).status_code == 404

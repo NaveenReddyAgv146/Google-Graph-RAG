@@ -28,6 +28,25 @@ from app.synthesis.models import (
 from app.synthesis.synthesizer import GroundedAnswerSynthesizer
 
 
+@pytest.mark.parametrize(
+    ("query", "disposition", "expected"),
+    [
+        ("Find a reservation platform", "needs_clarification", "Could you clarify"),
+        ("Find a collaboration platform", "needs_clarification", "Could you clarify"),
+        ("Find a vehicle reservation system integrated with GitLab CI.", "insufficient_evidence", "couldn't find approved evidence"),
+        ("Find a file sync solution with a measured 99.99% SLA.", "insufficient_evidence", "couldn't find approved evidence"),
+    ],
+)
+def test_non_answer_disposition_suppresses_draft(query, disposition, expected):
+    result = CitationValidator().validate_synthesis(
+        SynthesisResult(summary="Unverified draft.", disposition=disposition),
+        EvidencePack(query=query, intent="SOLUTION_DISCOVERY"),
+    )
+    assert expected in result.summary
+    assert "Unverified draft" not in result.summary
+    assert not result.validated_claims
+
+
 def test_end_to_end_pipeline_success_flow(monkeypatch):
     """Verify complete end-to-end execution: plan -> tool -> evidence selector -> synthesis -> validation."""
     import app.planning.orchestrator as orch_mod
@@ -80,6 +99,7 @@ def test_end_to_end_pipeline_success_flow(monkeypatch):
         return SynthesisResult(
             summary="Uber deployed geo-aware mobile request dispatch.",
             claims=[claim],
+            suggested_questions=["How do you route calls today?", "Where do requests typically wait?"],
         )
 
     orchestrator = PlanOrchestrator()
@@ -118,6 +138,11 @@ def test_end_to_end_pipeline_success_flow(monkeypatch):
     assert response.misattribution_count == 0
     assert len(response.validated_claims) == 1
     assert "geo-aware" in response.summary
+    assert response.suggested_questions == [
+        "How do you route calls today?",
+        "Where do requests typically wait?",
+    ]
+    assert "How do you route calls today?" not in response.summary
 
 
 def test_end_to_end_clarification_short_circuits():
@@ -264,6 +289,7 @@ async def test_root_agent_runner_intercepts_request_and_enforces_validation(monk
     """
     from google.adk.runners import Runner
     from google.adk.sessions import InMemorySessionService
+    from google import genai
     from google.genai import types
 
     from app.agent import root_agent
@@ -276,19 +302,45 @@ async def test_root_agent_runner_intercepts_request_and_enforces_validation(monk
             {
                 "card_id": "card_uber_runtime",
                 "document_id": "doc_uber",
+                "document_name": "Uber - 2008.pdf",
                 "project_name": "Uber Dispatch Service",
                 "verification_status": "APPROVED",
                 "citations": [
                     {
                         "chunk_id": "chunk_u1",
                         "document_id": "doc_uber",
+                            "page_number": 8,
                         "source_chunk_text": "SMS from any phone: pickup @work in 5",
                     }
                 ],
             }
         ],
     })
-    monkeypatch.setattr(orch_mod, "search_approved_solutions", lambda **kwargs: mock_search_res)
+    search = MagicMock(return_value=mock_search_res)
+    monkeypatch.setattr(orch_mod, "search_approved_solutions", search)
+    model_response = SynthesisResult(
+        summary="Draft summary",
+        claims=[GroundedClaim(
+            statement="Uber proposed using SMS to request pickups.",
+            claim_type=ClaimType.VERIFIED_FACT,
+            customer_name="Uber",
+            card_id="card_uber_runtime",
+            document_id="doc_uber",
+            evidence_refs=[EvidenceReference(
+                card_id="card_uber_runtime", chunk_id="chunk_u1",
+                document_id="doc_uber", customer_name="Uber",
+                exact_source_quote="SMS from any phone: pickup @work in 5",
+            )],
+        )],
+        suggested_questions=["How do riders request pickups today?", "Where do dispatchers see the longest delays?"],
+    )
+    model_client = MagicMock()
+    model = model_client.__enter__.return_value.models
+    model.generate_content.side_effect = [
+        MagicMock(text='{"query":"digital pickup requests and dispatch"}'),
+        MagicMock(text=model_response.model_dump_json()),
+    ]
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: model_client)
 
     # Initialize Runner
     session_service = InMemorySessionService()
@@ -304,9 +356,13 @@ async def test_root_agent_runner_intercepts_request_and_enforces_validation(monk
     )
 
     # Dispatch user message through ADK Runner
+    request = (
+        "I am meeting a regional taxi operator tomorrow. Find an approved example of digital pickup requests "
+        "and suggest two questions for the call."
+    )
     user_msg = types.Content(
         role="user",
-        parts=[types.Part.from_text(text="How did UberCab handle SMS booking?")],
+        parts=[types.Part.from_text(text=request)],
     )
 
     events = []
@@ -326,8 +382,11 @@ async def test_root_agent_runner_intercepts_request_and_enforces_validation(monk
         if ev.content and ev.content.parts:
             final_text += " ".join(p.text for p in ev.content.parts if p.text)
 
-    # Assert output contains validated architectural findings and card reference
-    assert len(final_text) > 0
-    assert "Uber" in final_text or "findings" in final_text.lower() or "card_uber_runtime" in final_text
+    assert search.call_args.kwargs["query"] == "digital pickup requests and dispatch"
+    assert request in model.generate_content.call_args.kwargs["contents"]
+    assert "Uber - 2008.pdf, Page 8" in final_text
+    assert "**Suggested questions for your call**" in final_text
+    assert "How do riders request pickups today?" in final_text
+    assert "Draft summary" not in final_text
 
 

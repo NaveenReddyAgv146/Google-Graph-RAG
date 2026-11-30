@@ -1,5 +1,6 @@
 """Backend client for invoking the private Discovery Copilot Reasoning Engine / Agent Runtime."""
 
+from contextlib import asynccontextmanager
 import logging
 from typing import Any, AsyncIterator
 import httpx
@@ -30,12 +31,13 @@ class BackendClient:
             logger.debug("Google ADC not configured or local environment: %s", exc)
         return {}
 
+    @asynccontextmanager
     async def forward_streaming_request(
         self,
         endpoint_url: str,
         body: dict[str, Any],
         gateway_assertion: str,
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncIterator[httpx.Response]:
         """Forwards A2A / reasoning_engine streaming request and streams back chunks."""
         headers = {
             "Content-Type": "application/json",
@@ -54,14 +56,7 @@ class BackendClient:
                 json=body,
                 headers=headers,
             ) as response:
-                if response.status_code >= 400:
-                    error_bytes = await response.aread()
-                    logger.warning("Backend returned HTTP %s: %s", response.status_code, error_bytes[:200])
-                    yield error_bytes
-                    return
-
-                async for chunk in response.aiter_bytes():
-                    yield chunk
+                yield response
         finally:
             if not self._http_client:
                 await client.aclose()

@@ -24,6 +24,7 @@ from google.adk.runners import Runner
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
+from app.app_utils.adk_display import AdkDisplayMiddleware
 from app.app_utils.reasoning_engine_adapter import (
     attach_reasoning_engine_routes,
 )
@@ -83,6 +84,7 @@ app: FastAPI = get_fast_api_app(
 app.title = "discovery-copilot"
 app.description = "API for interacting with the Agent discovery-copilot"
 
+app.add_middleware(AdkDisplayMiddleware)
 # Security: Enforce cryptographic IAP identity validation and prevent session spoofing
 app.add_middleware(EnforceAuthenticatedPrincipalMiddleware)
 

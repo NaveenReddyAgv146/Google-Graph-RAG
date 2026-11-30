@@ -106,13 +106,16 @@ class MockSpannerSnapshot:
             for ec in self.db.evidence_chunks:
                 # Find matching EvidenceLink
                 for el in self.db.evidence_links:
-                    if el["ChunkId"] == ec["ChunkId"]:
+                    if el["ChunkId"] == ec["ChunkId"] and el["DocumentId"] == ec["DocumentId"]:
                         cid = el["CardId"]
                         card = self.db.cards.get(cid)
                         if not card or card.get("VerificationStatus") != approved_status:
                             continue
                         if authorized_docs is not None and card["DocumentId"] not in authorized_docs:
                             continue
+                        if "el.DocumentId IN UNNEST" in query and authorized_docs is not None:
+                            if el["DocumentId"] not in authorized_docs:
+                                continue
                         dist = 0.05  # High similarity distance
                         rows.append(
                             (
@@ -134,6 +137,8 @@ class MockSpannerSnapshot:
                                 ec.get("TextContent"),
                                 el.get("Note"),
                                 dist,
+                                el["DocumentId"],
+                                el["FileName"],
                             )
                         )
             return rows
@@ -262,11 +267,12 @@ class MockSpannerDatabase:
 class MockEmbeddingClient:
     """Mock Vertex AI embedding client returning deterministic vectors."""
 
-    def get_embedding(self, text: str) -> list[float]:
+    def embed_text(self, text: str, *, task_type: str) -> list[float]:
+        assert task_type == "RETRIEVAL_QUERY"
         np.random.seed(42)
         return list(np.random.randn(768).astype(float))
 
-    def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
         np.random.seed(42)
         return [list(np.random.randn(768).astype(float)) for _ in texts]
 
@@ -332,7 +338,7 @@ def test_vector_to_card_linking(mock_bridge):
     rbac.resolve_principal_access = lambda user_email, database=None, group_resolver=None: ["doc_uber"]
 
     # Use query vector
-    query_vec = mock_bridge._embedding_client.get_embedding("fast pickup")
+    query_vec = mock_bridge._embedding_client.embed_text("fast pickup", task_type="RETRIEVAL_QUERY")
     cards = mock_bridge._search_vector_evidence_linked(
         query_vec=query_vec,
         principal_email="architect@enterprise.com",
@@ -341,6 +347,23 @@ def test_vector_to_card_linking(mock_bridge):
     assert cards[0].card_id == "card_appr_uber"
     assert len(cards[0].citations) == 1
     assert cards[0].citations[0].evidence_id == "ev_uber_1"
+
+
+def test_default_bridge_retrieves_paraphrase_with_embeddings(monkeypatch, mock_bridge):
+    from app.tools import discovery_tools
+    from common.rbac import rbac
+
+    monkeypatch.setattr(discovery_tools, "_bridge_instance", None)
+    monkeypatch.setattr(discovery_tools, "VertexEmbeddingsClient", MockEmbeddingClient)
+    monkeypatch.setattr(discovery_tools, "get_spanner_database", lambda: mock_bridge._database)
+    monkeypatch.setattr(rbac, "resolve_principal_access", lambda **kwargs: ["doc_uber"])
+
+    bridge = discovery_tools.get_bridge()
+    assert bridge._retrieval_service.search_approved_solutions(
+        principal_email="architect@enterprise.com", keyword="cab booking system"
+    ) == []
+    cards = bridge.search_approved_hybrid("cab booking system", "architect@enterprise.com")
+    assert [card["card_id"] for card in cards] == ["card_appr_uber"]
 
 
 def test_principal_identity_from_tool_context():

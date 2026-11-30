@@ -91,6 +91,11 @@ class MockSpannerSnapshot:
 
         # 2. Evidence query
         if "FROM EvidenceLinks el" in query:
+            assert "ec.TextContent" in query
+            assert "ec.ChunkText" not in query
+            assert "el.DocumentId = ec.DocumentId" in query
+            if "evidence_doc_ids" in params:
+                assert "el.DocumentId IN UNNEST(@evidence_doc_ids)" in query
             card_ids = params.get("card_ids", [])
             rows = []
             for e in self.db.evidence:
@@ -340,4 +345,5 @@ def test_graph_traversal_gql_approval_gating():
     assert traversal_results[0].card_id == "card_appr_1"
     assert traversal_results[0].verification_status == "APPROVED"
     assert "Cloud Spanner" in traversal_results[0].technologies
+    assert traversal_results[0].citations
 

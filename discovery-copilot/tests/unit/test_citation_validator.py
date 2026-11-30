@@ -48,6 +48,7 @@ def sample_evidence_pack():
         document_id="doc_uber",
         project_name="UberCab Dispatch Platform",
         customer_name="Uber",
+        document_name="3657b40bf264eb36_Uber_-_2008.pdf",
         evidence_chunks=[uber_chunk_1, uber_chunk_2],
     )
     card_canva = AuthoritativeCardEvidence(
@@ -109,7 +110,7 @@ def test_valid_claims_pass_with_100_percent_precision(sample_evidence_pack):
     )
 
     synthesis = SynthesisResult(
-        summary="Uber built geo-aware dispatch and Canva deployed Kubernetes pipelines.",
+        summary="Uber built geo-aware dispatch. An unsupported quantum system powers every ride.",
         claims=[claim_1, claim_2],
     )
 
@@ -119,6 +120,99 @@ def test_valid_claims_pass_with_100_percent_precision(sample_evidence_pack):
     assert res.quote_fidelity == 1.0
     assert len(res.validated_claims) == 2
     assert len(res.rejected_claims) == 0
+    assert "[Uber - 2008.pdf, Page 8]" in res.summary
+    assert "quantum" not in res.summary
+    assert all(value not in res.summary for value in ("card_uber", "chunk_uber_2", "doc_uber"))
+    assert res.validated_claims[0].evidence_refs[0].chunk_id == "chunk_uber_2"
+
+    from app.agent import _format_response_with_citations
+
+    rendered = _format_response_with_citations(res)
+    assert "Uber - 2008.pdf · Uber · Page 8" in rendered
+    assert "3657b40bf264eb36" not in rendered
+    assert all(value not in rendered for value in ("card_uber", "chunk_uber_2", "doc_uber"))
+
+
+@pytest.mark.parametrize("excerpt", ["50% reduction in wait time", "Confidential.pdf"])
+def test_talk_track_keeps_cited_claim_and_flags_unverified_target(sample_evidence_pack, excerpt):
+    query = "Can we claim a 50% reduction in wait time? Give me one safe sentence."
+    pack = sample_evidence_pack.model_copy(update={"query": query})
+    claim = GroundedClaim(
+        statement="The deck describes a proposal for requesting rides from geo-aware devices.",
+        claim_type=ClaimType.VERIFIED_FACT,
+        customer_name="Uber",
+        card_id="card_uber",
+        document_id="doc_uber",
+        evidence_refs=[EvidenceReference(
+            card_id="card_uber", chunk_id="chunk_uber_2", document_id="doc_uber",
+            customer_name="Uber", exact_source_quote="1-Click request from Geo-aware devices",
+        )],
+    )
+    result = CitationValidator().validate_synthesis(
+        SynthesisResult(
+            summary="Unverified draft",
+            answer_style="talk_track",
+            unverified_request_excerpt=excerpt,
+            claims=[claim],
+        ),
+        pack,
+    )
+    assert result.summary.startswith("**Suggested talk track**")
+    assert "Uber - 2008.pdf, Page 8" in result.summary
+    assert "50%" not in result.summary
+    if excerpt in query:
+        assert excerpt in result.insufficient_evidence_notes[0]
+    else:
+        assert not result.insufficient_evidence_notes
+
+
+@pytest.mark.parametrize(
+    ("disposition", "answer_style"),
+    [("source_lookup", "standard"), ("answer", "direct")],
+)
+def test_direct_answer_uses_validated_claim_and_authoritative_source(
+    sample_evidence_pack, disposition, answer_style
+):
+    reference = EvidenceReference(
+        card_id="card_uber",
+        chunk_id="chunk_uber_2",
+        document_id="doc_uber",
+        customer_name="Uber",
+        document_name="Draft filename.pdf",
+        page_number=99,
+        exact_source_quote="1-Click request from Geo-aware devices",
+    )
+    claim = GroundedClaim(
+        statement="Uber describes requests from geo-aware devices.",
+        claim_type=ClaimType.VERIFIED_FACT,
+        customer_name="Uber",
+        card_id="card_uber",
+        document_id="doc_uber",
+        evidence_refs=[reference],
+    )
+    result = CitationValidator().validate_synthesis(
+        SynthesisResult(
+            summary="Unvalidated draft.",
+            disposition=disposition,
+            answer_style=answer_style,
+            claims=[claim],
+        ),
+        sample_evidence_pack,
+    )
+    assert result.summary == "Uber describes requests from geo-aware devices. [Uber - 2008.pdf, Page 8]"
+
+
+def test_unvalidated_evidence_note_cannot_disclose_document_name(sample_evidence_pack):
+    result = CitationValidator().validate_synthesis(
+        SynthesisResult(
+            summary="Document access restricted.",
+            insufficient_evidence_notes=["Access to Confidential.pdf is restricted."],
+        ),
+        sample_evidence_pack,
+    )
+
+    assert "Confidential.pdf" not in result.summary
+    assert not result.insufficient_evidence_notes
 
 
 def test_fabricated_card_id_rejected(sample_evidence_pack):
@@ -377,4 +471,37 @@ def test_summary_rebuilt_cleanly_when_invalid_claims_purged(sample_evidence_pack
     # Final summary should have removed the ungrounded quantum claim and rebuilt from valid claims
     assert "quantum" not in res.summary.lower()
     assert "Uber enabled 1-Click requests" in res.summary
+    assert "Uber - 2008.pdf, Page 8" in res.summary
+    assert "card_uber" not in res.summary
+
+
+def test_provenance_filename_and_page_numbers_not_rejected_as_metrics(sample_evidence_pack):
+    """Verify numbers in authoritative filename (e.g. 2008) and Page N are not falsely rejected."""
+    validator = CitationValidator()
+
+    claim = GroundedClaim(
+        statement="Uber - 2008.pdf on Page 8 describes 1-Click requests from Geo-aware devices.",
+        claim_type=ClaimType.VERIFIED_FACT,
+        customer_name="Uber",
+        evidence_refs=[
+            EvidenceReference(
+                card_id="card_uber",
+                chunk_id="chunk_uber_2",
+                document_id="doc_uber",
+                exact_source_quote="1-Click request from Geo-aware devices",
+            )
+        ],
+    )
+
+    synthesis = SynthesisResult(
+        summary="Uber - 2008.pdf, Page 8",
+        disposition="source_lookup",
+        claims=[claim],
+    )
+    res = validator.validate_synthesis(synthesis, sample_evidence_pack)
+
+    assert res.is_valid is True
+    assert len(res.validated_claims) == 1
+    assert len(res.rejected_claims) == 0
+    assert "Uber - 2008.pdf, Page 8" in res.summary
 

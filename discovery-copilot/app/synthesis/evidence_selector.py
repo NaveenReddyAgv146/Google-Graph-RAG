@@ -73,6 +73,7 @@ class EvidenceSelector:
 
         # 1. Aggregate and deduplicate solution cards strictly from successful outputs
         deduped_cards_by_id: dict[str, AuthoritativeCardEvidence] = {}
+        best_task_rank: dict[str, int] = {}
 
         for task_id, output in subtask_results.items():
             if not isinstance(output, dict):
@@ -85,7 +86,7 @@ class EvidenceSelector:
             if not solutions_raw and "card_id" in output:
                 solutions_raw = [output]
 
-            for s in solutions_raw:
+            for rank, s in enumerate(solutions_raw):
                 if not isinstance(s, dict):
                     continue
                 cid = s.get("card_id")
@@ -97,6 +98,7 @@ class EvidenceSelector:
                 if status != "APPROVED":
                     logger.warning("Dropped unapproved candidate '%s' (status=%s)", cid, status)
                     continue
+                best_task_rank[cid] = min(rank, best_task_rank.get(cid, rank))
 
                 # Extract or infer customer name
                 proj = s.get("project_name") or "Enterprise Solution"
@@ -151,8 +153,9 @@ class EvidenceSelector:
                             deduped_cards_by_id[cid].evidence_chunks.append(chk)
                             existing_chunks.add(chk.chunk_id)
 
-        candidate_cards = list(deduped_cards_by_id.values())
-
+        candidate_cards = [
+            deduped_cards_by_id[cid] for cid in sorted(deduped_cards_by_id, key=best_task_rank.__getitem__)
+        ]
         if not candidate_cards:
             return EvidencePack(
                 query=query,
@@ -210,7 +213,10 @@ class EvidenceSelector:
             q_vec = np.array(query_embedding, dtype=np.float32)
         elif self._embedding_client and query.strip():
             try:
-                q_vec = np.array(self._embedding_client.get_embedding(query), dtype=np.float32)
+                q_vec = np.array(
+                    self._embedding_client.embed_text(query, task_type="RETRIEVAL_QUERY"),
+                    dtype=np.float32,
+                )
             except Exception as e:
                 logger.warning("Query embedding generation failed: %s", e)
 
@@ -224,7 +230,7 @@ class EvidenceSelector:
                     f"{c.project_name} {c.business_problem or ''} {c.proposed_solution or ''} {c.implemented_solution or ''}"
                     for c in candidates
                 ]
-                cand_vecs = np.array(self._embedding_client.get_embeddings(card_texts), dtype=np.float32)
+                cand_vecs = np.array(self._embedding_client.embed_texts(card_texts), dtype=np.float32)
             except Exception as e:
                 logger.warning("Candidate embeddings generation failed: %s", e)
 
@@ -258,6 +264,5 @@ class EvidenceSelector:
         for key, canonical in known_customers:
             if key in text:
                 return canonical
-        # Fallback to first word of project name
-        return project_name.split()[0] if project_name.split() else "Enterprise Customer"
+        return project_name.strip() or "Enterprise Solution"
 

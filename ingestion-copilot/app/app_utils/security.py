@@ -16,6 +16,7 @@ Enforces:
    - Validates service account identity matches authorized Pub/Sub publisher SA.
 3. Local/Test Authentication Support:
    - Header: 'X-Enterprise-Test-Principal' (strictly permitted ONLY when ENABLE_LOCAL_TEST_AUTH='true').
+   - A configured browser identity is accepted only on loopback upload and review routes.
    - Header: 'X-Enterprise-Test-PubSub-Principal' for Pub/Sub push testing.
    - Rejects unverified or malformed test identities.
 4. Fail-Closed Security Policy:
@@ -38,7 +39,9 @@ import urllib.error
 import urllib.request
 
 from fastapi import Request, Response, status
+from fastapi.responses import JSONResponse, RedirectResponse
 from google.auth import jwt as google_jwt
+from starlette.authentication import SimpleUser
 from starlette.middleware.base import BaseHTTPMiddleware
 
 logger = logging.getLogger("ingestion_copilot.security")
@@ -64,6 +67,11 @@ DEFAULT_ALLOWED_PUBSUB_SERVICE_ACCOUNTS = frozenset({
     "cloud-run-pubsub-invoker@xenon-broker-513704-s9.iam.gserviceaccount.com",
 })
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_BROWSER_PATHS = frozenset({
+    "/", "/upload", "/api/v1/documents/upload", "/api/v1/documents/status",
+})
+
 
 class AuthenticationError(Exception):
     """Raised when request identity authentication fails."""
@@ -75,7 +83,40 @@ class AuthorizationError(AuthenticationError):
 
 def is_local_test_auth_enabled() -> bool:
     """Checks whether explicit local test authentication is enabled."""
-    return os.getenv("ENABLE_LOCAL_TEST_AUTH", "false").lower() in ("true", "1")
+    environment = os.getenv("ENVIRONMENT") or os.getenv("ENV") or ""
+    production = bool(os.getenv("K_SERVICE")) or environment.lower() in ("prod", "production")
+    return not production and os.getenv("ENABLE_LOCAL_TEST_AUTH", "false").lower() in ("true", "1")
+
+
+def _local_browser_principal(request: Request) -> str | None:
+    """Read the configured test identity for direct loopback portal requests."""
+    path = request.url.path
+    if path not in _LOCAL_BROWSER_PATHS and not path.startswith("/api/v1/reviews/"):
+        return None
+    server = request.scope.get("server")
+    if (
+        request.url.hostname not in _LOOPBACK_HOSTS
+        or request.client is None
+        or request.client.host not in _LOOPBACK_HOSTS
+        or not server
+        or server[0] not in _LOOPBACK_HOSTS
+        or any(header in request.headers for header in (
+            "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        ))
+    ):
+        return None
+
+    origin = request.headers.get("origin")
+    expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+    if request.headers.get("sec-fetch-site") not in (None, "none", "same-origin"):
+        return None
+    if request.method not in ("GET", "HEAD") and origin != expected_origin:
+        return None
+    if origin is not None and origin != expected_origin:
+        return None
+
+    email = os.getenv("LOCAL_TEST_BROWSER_EMAIL", "").strip().lower()
+    return email if EMAIL_REGEX.fullmatch(email) else None
 
 
 def get_iap_audience() -> str | None:
@@ -288,13 +329,15 @@ def verify_pubsub_oidc_jwt(
 
 
 def extract_authenticated_principal(request: Request) -> str:
-    """Extracts and verifies the caller's authenticated identity via Google Cloud IAP.
+    """Extracts the caller's verified IAP identity or configured local test identity.
 
     Fails closed if authentication is missing or invalid.
     """
     iap_jwt = request.headers.get("X-Goog-IAP-JWT-Assertion")
     if iap_jwt:
         audience = get_iap_audience()
+        if not audience:
+            raise AuthenticationError("IAP audience is not configured")
         claims = verify_iap_jwt(iap_jwt, expected_audience=audience)
         email = claims.get("email")
         if not email or not EMAIL_REGEX.match(email):
@@ -303,8 +346,14 @@ def extract_authenticated_principal(request: Request) -> str:
 
     if is_local_test_auth_enabled():
         test_principal = request.headers.get("X-Enterprise-Test-Principal")
-        if test_principal and EMAIL_REGEX.match(test_principal.strip()):
-            return test_principal.strip().lower()
+        if test_principal is not None:
+            test_principal = test_principal.strip().lower()
+            if not EMAIL_REGEX.fullmatch(test_principal):
+                raise AuthenticationError("Invalid test principal")
+            return test_principal
+        if browser_principal := _local_browser_principal(request):
+            request.state.local_browser_authenticated = True
+            return browser_principal
 
     raise AuthenticationError("Authentication required: Missing valid X-Goog-IAP-JWT-Assertion.")
 
@@ -338,6 +387,19 @@ def extract_and_verify_pubsub_principal(request: Request) -> str:
     raise AuthenticationError("Pub/Sub OIDC authentication required: Missing or invalid Authorization Bearer token.")
 
 
+async def authenticate_pilot_a2a(request: Request) -> str:
+    """Verify end-user OAuth independently of Cloud Run invoker IAM."""
+    from gateway.app.token_introspector import TokenIntrospector
+
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise AuthenticationError("End-user OAuth bearer token required")
+    result = await TokenIntrospector().introspect(token.strip())
+    if result["email"] != "aiagent.testing125@gmail.com":
+        raise AuthenticationError("Identity is outside the ingestion pilot")
+    return result["email"]
+
+
 class EnforceAuthenticatedPrincipalMiddleware(BaseHTTPMiddleware):
     """Middleware enforcing authenticated caller identity across all API and ADK routes."""
 
@@ -347,17 +409,39 @@ class EnforceAuthenticatedPrincipalMiddleware(BaseHTTPMiddleware):
         if request.url.path in self.EXEMPT_PATHS:
             return await call_next(request)
 
-        try:
-            authenticated_email = extract_authenticated_principal(request)
-        except AuthenticationError as exc:
-            logger.warning("Rejecting unauthenticated request to '%s': %s", request.url.path, exc)
-            return Response(
-                content=f'{{"detail": "{str(exc)}"}}',
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                media_type="application/json",
-            )
+        pilot_enabled = os.getenv("ENABLE_GEMINI_PILOT_REVIEWER", "").lower() == "true"
+        if pilot_enabled and request.method == "GET" and request.url.path == "/a2a/app/.well-known/agent-card.json":
+            return await call_next(request)
+        if (
+            pilot_enabled
+            and request.url.path.rstrip("/") == "/a2a/app"
+            and request.method == "POST"
+        ):
+            from gateway.app.token_introspector import TokenIntrospectionError
+
+            try:
+                authenticated_email = await authenticate_pilot_a2a(request)
+            except TokenIntrospectionError as exc:
+                return JSONResponse({"detail": "End-user OAuth rejected"}, status_code=exc.status_code)
+            except AuthenticationError:
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        else:
+            try:
+                authenticated_email = extract_authenticated_principal(request)
+            except AuthenticationError as exc:
+                logger.warning("Rejecting unauthenticated request to '%s': %s", request.url.path, exc)
+                return JSONResponse({"detail": "Authentication required"}, status_code=401)
+
 
         request.state.authenticated_user_email = authenticated_email
+        if request.url.path.startswith("/a2a/"):
+            request.scope["user"] = SimpleUser(authenticated_email)
+        if (
+            request.method == "GET"
+            and request.url.path == "/"
+            and getattr(request.state, "local_browser_authenticated", False)
+        ):
+            return RedirectResponse("/upload", headers={"Cache-Control": "no-store"})
 
         path_parts = request.url.path.strip("/").split("/")
         if len(path_parts) >= 4 and path_parts[0] == "apps" and path_parts[2] == "users":

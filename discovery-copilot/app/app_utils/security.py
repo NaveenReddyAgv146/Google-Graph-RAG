@@ -28,9 +28,13 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+from urllib.parse import urlencode
 
 from fastapi import Request, Response, status
+from fastapi.responses import RedirectResponse
+from google.adk.cli.api_server import RunAgentRequest
 from google.auth import jwt as google_jwt
+from starlette.authentication import SimpleUser
 from starlette.middleware.base import BaseHTTPMiddleware
 
 logger = logging.getLogger("discovery_copilot.security")
@@ -670,6 +674,51 @@ def extract_authenticated_principal(request: Request) -> str:
     return extract_and_verify_principal(request)
 
 
+async def _local_chat_principal(request: Request) -> str | None:
+    """Allow the configured test identity on direct loopback ADK chat requests."""
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    server = request.scope.get("server")
+    if (
+        not is_local_test_auth_enabled()
+        or request.url.hostname not in loopback
+        or request.client is None or request.client.host not in loopback
+        or not server or server[0] not in loopback
+        or any(name in request.headers for name in (
+            "authorization", "x-goog-iap-jwt-assertion", "x-enterprise-gateway-assertion",
+            "x-enterprise-test-principal", "forwarded", "x-forwarded-for",
+            "x-forwarded-host", "x-forwarded-proto",
+        ))
+        or request.headers.get("sec-fetch-site") not in (None, "none", "same-origin")
+    ):
+        return None
+    email = os.getenv("LOCAL_TEST_BROWSER_EMAIL", "").strip().lower()
+    if not EMAIL_REGEX.fullmatch(email):
+        return None
+    origin = request.headers.get("origin")
+    expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+    read_only = request.method in ("GET", "HEAD")
+    if origin != expected_origin and (origin is not None or not read_only):
+        return None
+
+    path = request.url.path
+    sessions = f"/apps/app/users/{email}/sessions"
+    if read_only and (
+        path in {"/", "/dev-ui", "/list-apps", "/apps/app/app-info", sessions}
+        or path.startswith(("/dev-ui/", sessions + "/"))
+    ):
+        return email
+    if request.method == "POST" and path == sessions:
+        return email
+    if request.method == "POST" and path == "/run_sse":
+        try:
+            run = RunAgentRequest.model_validate(await request.json())
+        except ValueError:
+            return None
+        if run.user_id == email and run.app_name == "app":
+            return email
+    return None
+
+
 class EnforceAuthenticatedPrincipalMiddleware(BaseHTTPMiddleware):
     """Middleware enforcing authenticated caller identity across all API and ADK routes."""
 
@@ -715,6 +764,14 @@ class EnforceAuthenticatedPrincipalMiddleware(BaseHTTPMiddleware):
         try:
             authenticated_email = extract_and_verify_principal(request)
         except AuthenticationError as exc:
+            if local_email := await _local_chat_principal(request):
+                if request.url.path == "/":
+                    return RedirectResponse(
+                        "/dev-ui/?" + urlencode({"userId": local_email}),
+                        headers={"Cache-Control": "no-store"},
+                    )
+                request.state.authenticated_user_email = local_email
+                return await call_next(request)
             logger.warning("Rejecting unauthenticated request to '%s': %s", request.url.path, exc.message)
             return Response(
                 content=f'{{"detail": "{exc.message}"}}',
@@ -724,6 +781,8 @@ class EnforceAuthenticatedPrincipalMiddleware(BaseHTTPMiddleware):
 
         # 2. Bind verified identity to request state
         request.state.authenticated_user_email = authenticated_email
+        if request.url.path.startswith("/a2a/"):
+            request.scope["user"] = SimpleUser(authenticated_email)
 
         return await call_next(request)
 

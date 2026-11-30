@@ -39,6 +39,9 @@ class GatewaySettings(BaseSettings):
     # Google Workspace Hosted Domain Policy
     required_workspace_domain: str = os.getenv("REQUIRED_WORKSPACE_DOMAIN", "enterprise.com")
 
+    # Enable only on a pilot deployment configured with the pilot OAuth client.
+    enable_gemini_pilot_reviewer: bool = False
+
     # Gateway Token Minting Configuration
     gateway_issuer: str = os.getenv(
         "GATEWAY_ISSUER", "https://gateway.enterprise-graphrag.internal"

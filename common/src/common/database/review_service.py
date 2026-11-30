@@ -183,6 +183,8 @@ class SolutionCardReviewService:
         card_id: str,
         reviewer: AuthenticatedReviewer,
         decision: ReviewDecisionRequest,
+        *,
+        require_document_admin: bool = False,
     ) -> ReviewExecutionResult:
         """Executes review action in an atomic read-write Spanner transaction."""
         if not isinstance(reviewer, AuthenticatedReviewer):
@@ -213,10 +215,31 @@ class SolutionCardReviewService:
         review_id = decision.idempotency_key or f"rev_{uuid.uuid4().hex}"
 
         def _transactional_step(transaction):
+            if require_document_admin:
+                access = transaction.execute_sql(
+                    """
+                    SELECT 1 FROM SolutionCards sc
+                    JOIN DocumentAccess da ON da.DocumentId = sc.DocumentId
+                    WHERE sc.CardId = @card_id AND da.PrincipalId = @principal_id
+                      AND da.AccessLevel = 'ADMIN'
+                    LIMIT 1
+                    """,
+                    params={
+                        "card_id": card_id,
+                        "principal_id": f"google:{reviewer.reviewer_email.lower()}",
+                    },
+                    param_types={
+                        "card_id": spanner.param_types.STRING,
+                        "principal_id": spanner.param_types.STRING,
+                    },
+                )
+                if next(iter(access), None) is None:
+                    raise CardNotFoundError("Solution card not found")
+
             # Check for existing review with this review_id (idempotency check)
             existing_reviews = list(
                 transaction.execute_sql(
-                    "SELECT CardId, Action, PreviousStatus, NewStatus "
+                    "SELECT CardId, Action, PreviousStatus, NewStatus, ReviewerEmail "
                     "FROM SolutionCardReviews WHERE CardId = @card_id AND ReviewId = @review_id",
                     params={"card_id": card_id, "review_id": review_id},
                     param_types={
@@ -228,6 +251,10 @@ class SolutionCardReviewService:
             if existing_reviews:
                 # Idempotent replay: already committed under this review_id
                 ex = existing_reviews[0]
+                if require_document_admin and (
+                    ex[1] != decision.action.value or ex[4] != reviewer.reviewer_email.lower()
+                ):
+                    raise InvalidStateTransitionError("The review key belongs to a different decision")
                 logger.info("Idempotent replay detected for CardId='%s', ReviewId='%s'", card_id, review_id)
                 return ex[2], ex[3]
 

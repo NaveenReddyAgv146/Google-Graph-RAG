@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any
 
@@ -17,8 +18,15 @@ PERMITTED_ACCESS_LEVELS = frozenset({"READ", "WRITE", "ADMIN"})
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9]+(\.[a-zA-Z0-9-]+)+$")
 
 
+def get_upload_reviewers() -> set[str]:
+    """Return the configured reviewers for uploads through the ingestion portal."""
+    emails = os.getenv("UPLOAD_REVIEWER_EMAILS", "").lower().split(",")
+    return {email.strip() for email in emails if EMAIL_REGEX.fullmatch(email.strip())}
+
+
 def resolve_principal_access(
-    user_email: str, database: Any = None, group_resolver: Any = None
+    user_email: str, database: Any = None, group_resolver: Any = None,
+    *, required_level: str | None = None,
 ) -> list[str]:
     """Authoritatively resolves which DocumentIds a principal has read retrieval access to.
 
@@ -69,6 +77,10 @@ def resolve_principal_access(
             logger.error("Failed to acquire Spanner database handle: %s", exc)
             return []
 
+    access_levels = PERMITTED_ACCESS_LEVELS if required_level is None else PERMITTED_ACCESS_LEVELS & {required_level}
+    if not access_levels:
+        return []
+
     query = """
         SELECT DISTINCT DocumentId
         FROM DocumentAccess
@@ -77,7 +89,7 @@ def resolve_principal_access(
     """
     params = {
         "principal_id": principal_id,
-        "permitted_levels": list(PERMITTED_ACCESS_LEVELS),
+        "permitted_levels": list(access_levels),
     }
     param_types = {
         "principal_id": spanner.param_types.STRING,

@@ -40,6 +40,17 @@ class SolutionCardSummary(BaseModel):
     okf_uri: str | None = None
 
 
+class ReviewUploadProgress(BaseModel):
+    document_id: str
+    document_name: str | None = None
+    status: str | None = None
+
+
+class ReviewQueue(BaseModel):
+    cards: list[SolutionCardSummary] = Field(default_factory=list)
+    documents: list[ReviewUploadProgress] = Field(default_factory=list)
+
+
 class SolutionCardReviewDetail(BaseModel):
     """Complete SolutionCard payload with full evidence and audit history."""
 
@@ -55,6 +66,7 @@ class SolutionCardReviewDetail(BaseModel):
     okf_uri: str | None = None
     evidence_links: list[EvidenceDetail] = Field(default_factory=list)
     review_history: list[dict[str, Any]] = Field(default_factory=list)
+    available_actions: list[ReviewAction] = Field(default_factory=list)
 
 
 class ReviewActionRequest(BaseModel):

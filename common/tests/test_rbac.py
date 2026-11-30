@@ -140,11 +140,24 @@ def test_live_authorized_user_retrieves_uber_document():
     db = get_database()
     docs = resolve_principal_access("aiagent.testing125@gmail.com", database=db)
 
-    # In live DocumentAccess, aiagent.testing125@gmail.com has 5 authorized documents
     assert "1s0DCTjCu0GIFW1Kmj-Yt1FnQSAxsiHN_" in docs, (
         f"Expected Uber document ID '1s0DCTjCu0GIFW1Kmj-Yt1FnQSAxsiHN_' in authorized list: {docs}"
     )
-    assert len(docs) == 5
+    with db.snapshot() as snapshot:
+        expected = {
+            row[0]
+            for row in snapshot.execute_sql(
+                """
+                SELECT DISTINCT DocumentId
+                FROM DocumentAccess
+                WHERE PrincipalId = @principal
+                  AND AccessLevel IN ('READ', 'WRITE', 'ADMIN')
+                """,
+                params={"principal": "google:aiagent.testing125@gmail.com"},
+                param_types={"principal": spanner.param_types.STRING},
+            )
+        }
+    assert set(docs) == expected
 
 
 @pytest.mark.integration

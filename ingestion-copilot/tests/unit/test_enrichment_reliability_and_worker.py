@@ -290,6 +290,9 @@ def test_1_successful_automatic_ingestion_and_enrichment():
     assert result["chunks_count"] == 5
     assert result["enrichment_status"] == "SUCCESS"
     assert result["sidecar_sha256"] == "abc123hash"
+    update = mock_db.last_transaction.execute_update.call_args
+    assert "SET Status = 'ENRICHING'" in update.args[0]
+    assert update.kwargs["params"] == {"doc_id": doc_id}
     mock_pdf_orch.ingest_pdf.assert_called_once_with(gcs_uri)
     mock_enrich_orch.run.assert_called_once_with(doc_id)
 

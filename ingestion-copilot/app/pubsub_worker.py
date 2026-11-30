@@ -43,7 +43,11 @@ def publish_ingestion_event(
     Returns:
         (success: bool, error_or_message_id: str | None)
     """
-    publisher = publisher_client or pubsub_v1.PublisherClient()
+    try:
+        publisher = publisher_client or pubsub_v1.PublisherClient()
+    except Exception as exc:
+        logger.exception("Could not initialize the ingestion publisher")
+        return False, str(exc)
     topic_path = settings.ingestion_pubsub_topic
     payload = json.dumps({
         "event_type": "DOCUMENT_UPLOADED",
@@ -202,6 +206,14 @@ def process_ingestion_event(
             }
 
         if ingest_result.status == IngestionStatus.BATCH_REQUIRED:
+            db.run_in_transaction(
+                lambda transaction: transaction.execute_update(
+                    "UPDATE Documents SET Status = 'BATCH_REQUIRED' "
+                    "WHERE DocumentId = @doc_id AND Status IN ('DISCOVERED', 'PUBLISH_FAILED')",
+                    params={"doc_id": doc_id},
+                    param_types={"doc_id": spanner.param_types.STRING},
+                )
+            )
             logger.warning(
                 "Document '%s' requires batch processing: %s",
                 doc_id,
@@ -235,6 +247,14 @@ def process_ingestion_event(
 
     # 4. Automatic Enrichment Phase
     try:
+        db.run_in_transaction(
+            lambda transaction: transaction.execute_update(
+                "UPDATE Documents SET Status = 'ENRICHING' WHERE DocumentId = @doc_id "
+                "AND Status IN ('PROCESSED', 'EXTRACTION_COMPLETED', 'FAILED')",
+                params={"doc_id": target_doc_id},
+                param_types={"doc_id": spanner.param_types.STRING},
+            )
+        )
         enrich_result = enricher.run(target_doc_id)
     except Exception as exc:
         logger.exception("Worker enrichment failed for doc '%s': %s", target_doc_id, exc)
@@ -285,15 +305,13 @@ def process_ingestion_event(
 def reconcile_unprocessed_documents(
     database: Any = None,
     publisher_client: Any = None,
+    reviewer_email: str | None = None,
     batch_size: int = 50,
 ) -> dict[str, Any]:
     """Bounded, idempotent reconciliation worker.
 
-    Recovers abandoned DISCOVERED and PUBLISH_FAILED documents:
-    1. If a document already has chunks in EvidenceChunks, automatically repairs
-       its status to 'EXTRACTION_COMPLETED' without redundant reprocessing.
-    2. If a document has 0 chunks, re-publishes the ingestion event to Pub/Sub with backoff.
-    3. Strictly bounded by MAX_RECONCILIATION_BATCH_SIZE (default: 50, max: 200).
+    Requeues incomplete portal PDFs. The worker reuses existing evidence chunks
+    and resumes enrichment. HTTP callers are limited to documents they administer.
     """
     bounded_limit = min(max(1, batch_size), MAX_RECONCILIATION_BATCH_SIZE)
     db = database or get_database()
@@ -309,14 +327,25 @@ def reconcile_unprocessed_documents(
             SELECT d.DocumentId, d.FileName, d.GcsUri, d.Status,
                    (SELECT COUNT(1) FROM EvidenceChunks c WHERE c.DocumentId = d.DocumentId) AS ChunkCount
             FROM Documents d
-            WHERE d.Status IN ('PUBLISH_FAILED', 'DISCOVERED')
-            LIMIT @limit
+            WHERE d.Status IN ('PUBLISH_FAILED', 'DISCOVERED', 'PROCESSED', 'EXTRACTION_COMPLETED', 'FAILED')
+              AND STARTS_WITH(d.GcsUri, @raw_prefix)
+              AND REGEXP_CONTAINS(d.DocumentId, r'^doc_[0-9a-f]{32}$')
             """
+            params = {"limit": bounded_limit, "raw_prefix": f"gs://{settings.gcs_mumbai_bucket}/raw/"}
+            param_types = {"limit": spanner.param_types.INT64, "raw_prefix": spanner.param_types.STRING}
+            if reviewer_email:
+                query += """
+                    AND EXISTS (SELECT 1 FROM DocumentAccess a WHERE a.DocumentId = d.DocumentId
+                                AND a.PrincipalId = @principal AND a.AccessLevel = 'ADMIN')
+                """
+                params["principal"] = f"google:{reviewer_email.lower()}"
+                param_types["principal"] = spanner.param_types.STRING
+            query += " ORDER BY d.DocumentId LIMIT @limit"
             rows = list(
                 snapshot.execute_sql(
                     query,
-                    params={"limit": bounded_limit},
-                    param_types={"limit": spanner.param_types.INT64},
+                    params=params,
+                    param_types=param_types,
                 )
             )
 
@@ -329,32 +358,6 @@ def reconcile_unprocessed_documents(
                 row[4] or 0,
             )
 
-            # Case A: Document already extracted; repair status to EXTRACTION_COMPLETED
-            if chunk_count > 0:
-
-                def _repair_status(txn: Any) -> None:
-                    txn.update(
-                        table="Documents",
-                        columns=["DocumentId", "Status"],
-                        values=[[doc_id, "EXTRACTION_COMPLETED"]],
-                    )
-
-                db.run_in_transaction(_repair_status)
-                recovered_completed_count += 1
-                processed_docs.append({
-                    "document_id": doc_id,
-                    "action": "STATUS_REPAIRED_COMPLETED",
-                    "chunk_count": chunk_count,
-                    "previous_status": current_status,
-                })
-                logger.info(
-                    "Reconciliation: Repaired doc '%s' status to EXTRACTION_COMPLETED (%d chunks present).",
-                    doc_id,
-                    chunk_count,
-                )
-                continue
-
-            # Case B: Document has 0 chunks; re-publish event to Pub/Sub
             if not gcs_uri:
                 logger.warning("Reconciliation: Doc '%s' missing GcsUri. Skipping re-publish.", doc_id)
                 continue
@@ -369,32 +372,16 @@ def reconcile_unprocessed_documents(
                 publisher_client=publisher_client,
             )
             if success:
-
-                def _update_to_discovered(txn: Any) -> None:
-                    txn.update(
-                        table="Documents",
-                        columns=["DocumentId", "Status"],
-                        values=[[doc_id, "DISCOVERED"]],
-                    )
-
-                db.run_in_transaction(_update_to_discovered)
                 republished_count += 1
+                recovered_completed_count += int(chunk_count > 0)
                 processed_docs.append({
                     "document_id": doc_id,
                     "action": "REPUBLISHED_FOR_INGESTION",
                     "message_id": err_or_id,
                     "previous_status": current_status,
+                    "chunk_count": chunk_count,
                 })
             else:
-
-                def _mark_failed(txn: Any) -> None:
-                    txn.update(
-                        table="Documents",
-                        columns=["DocumentId", "Status"],
-                        values=[[doc_id, "PUBLISH_FAILED"]],
-                    )
-
-                db.run_in_transaction(_mark_failed)
                 failed_count += 1
                 processed_docs.append({
                     "document_id": doc_id,

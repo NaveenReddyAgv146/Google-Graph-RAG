@@ -37,6 +37,7 @@ from common.database.review_service import (
     SolutionCardReviewService,
 )
 from common.models.schema import VerificationStatus
+from common.search.discovery_service import DiscoveryRetrievalService
 
 
 class MockSpannerSnapshot:
@@ -58,12 +59,68 @@ class MockSpannerSnapshot:
             raise ValueError("Cannot re-use single-use snapshot.")
         self._read_request_count += 1
         params = params or {}
+        if "WITH reviewable AS" in query:
+            ids = self.db.admin_documents if params["principal"] == "google:chief.architect@enterprise.com" else set()
+            cards = [
+                (0, c["CardId"], c["DocumentId"], c["FileName"], c["ProjectName"],
+                 c["VerificationStatus"], c["OkfUri"],
+                 sum(e["CardId"] == c["CardId"] and e["DocumentId"] in ids for e in self.db.evidence), None)
+                for c in self.db.cards.values() if c["DocumentId"] in ids
+                and params["card_status"] in (None, c["VerificationStatus"])
+            ]
+            documents = [
+                (1, None, doc_id, name, None, None, None, 0, state)
+                for doc_id, name, state in getattr(self.db, "upload_documents", [])
+                if params["include_uploads"] and doc_id in ids
+                and not any(c["DocumentId"] == doc_id for c in self.db.cards.values())
+            ]
+            return cards + documents
+        if "FROM Documents d" in query and "NOT EXISTS" in query:
+            return [
+                row for row in self.db.upload_documents
+                if row[0] in params["document_ids"]
+                and not any(card["DocumentId"] == row[0] for card in self.db.cards.values())
+            ]
+        if "SELECT DISTINCT DocumentId" in query and "FROM DocumentAccess" in query:
+            if params["principal_id"] == "google:chief.architect@enterprise.com":
+                assert params["permitted_levels"] == ["ADMIN"]
+                return [(doc_id,) for doc_id in self.db.admin_documents]
+            if params["principal_id"] == "google:reader@example.com":
+                assert "READ" in params["permitted_levels"]
+                return [("doc_1",)]
+            return []
+        if "WHERE sc.VerificationStatus = @approved_status" in query:
+            return [
+                (
+                    c["CardId"], c["DocumentId"], c["FileName"], c["ProjectName"],
+                    c["BusinessProblem"], c["ProposedSolution"], c["ImplementedSolution"],
+                    c["Outcome"], c["VerificationStatus"], c["OkfUri"],
+                )
+                for c in self.db.cards.values()
+                if c["VerificationStatus"] == params["approved_status"]
+                and c["DocumentId"] in params["authorized_doc_ids"]
+            ]
+        if "el.CardId IN UNNEST(@card_ids)" in query:
+            return [
+                (
+                    e["CardId"], e["EvidenceId"], e["ChunkId"], e["DocumentId"], e["FileName"],
+                    e["PageNumber"], e["SlideNumber"], e["Modality"], e["TextContent"], e["Note"],
+                )
+                for e in self.db.evidence if e["CardId"] in params["card_ids"]
+            ]
+        if "FROM SolutionSupportsTech" in query:
+            return []
         # 1. List SolutionCards
         if "FROM SolutionCards sc" in query and "LEFT JOIN Documents d" in query:
             if "WHERE sc.CardId = @card_id" in query:
                 card_id = params.get("card_id")
                 if card_id in self.db.cards:
                     c = self.db.cards[card_id]
+                    if "principal" in params and (
+                        params["principal"] != "google:chief.architect@enterprise.com"
+                        or c["DocumentId"] not in self.db.admin_documents
+                    ):
+                        return []
                     return [
                         (
                             c["CardId"],
@@ -84,6 +141,8 @@ class MockSpannerSnapshot:
             status_filter = params.get("status")
             rows = []
             for c in self.db.cards.values():
+                if "document_ids" in params and c["DocumentId"] not in params["document_ids"]:
+                    continue
                 st = c.get("VerificationStatus", "DRAFT")
                 if status_filter and st != status_filter:
                     continue
@@ -106,6 +165,10 @@ class MockSpannerSnapshot:
             card_id = params.get("card_id")
             matching_evs = []
             for e in self.db.evidence:
+                if "document_ids" in params and e["DocumentId"] not in params["document_ids"]:
+                    continue
+                if "principal" in params and e["DocumentId"] not in self.db.admin_documents:
+                    continue
                 if e["CardId"] == card_id:
                     if "el.DocumentId" in query:
                         matching_evs.append(
@@ -120,7 +183,7 @@ class MockSpannerSnapshot:
                                 e.get("TextContent", "Evidence text content"),
                                 e.get("SourceGcsUri", "gs://bucket/doc.pdf"),
                                 e.get("Note", "Citation note"),
-                            )
+                            ) + ((e.get("ClaimType"),) if "el.ClaimType" in query else ())
                         )
                     else:
                         # CLI query format
@@ -187,11 +250,15 @@ class MockSpannerTransaction:
 
     def execute_sql(self, query, params=None, param_types=None):
         params = params or {}
+        if "JOIN DocumentAccess" in query:
+            card = self.db.cards.get(params["card_id"])
+            assert params["principal_id"] == "google:chief.architect@enterprise.com"
+            return [(1,)] if card and card["DocumentId"] in self.db.admin_documents else []
         if "FROM SolutionCardReviews" in query:
             card_id = params.get("card_id")
             review_id = params.get("review_id")
             return [
-                (r["CardId"], r["Action"], r["PreviousStatus"], r["NewStatus"])
+                (r["CardId"], r["Action"], r["PreviousStatus"], r["NewStatus"], r["ReviewerEmail"])
                 for r in self.db.reviews
                 if r["CardId"] == card_id and r["ReviewId"] == review_id
             ]
@@ -237,6 +304,7 @@ class MockSpannerDatabase:
     """Mock database backing review endpoints."""
 
     def __init__(self):
+        self.admin_documents = {"doc_1", "doc_2"}
         self.cards = {
             "card_pending_1": {
                 "CardId": "card_pending_1",
@@ -346,16 +414,73 @@ def test_api_list_cards(client):
     assert pending_cards[0]["evidence_count"] == 1
 
 
-def test_api_get_card_detail(client):
+def test_review_dashboard_requires_verified_request_identity():
+    app = FastAPI()
+    app.include_router(router)
+    response = TestClient(app).get("/api/v1/reviews/ui")
+    assert response.status_code == 401
+
+
+def test_reviews_are_scoped_to_document_admin_access(client, test_app):
+    _, database = test_app
+    database.admin_documents = {"doc_2"}
+    assert [card["card_id"] for card in client.get("/api/v1/reviews/cards").json()] == ["card_approved_1"]
+    assert client.get("/api/v1/reviews/cards/card_pending_1").status_code == 404
+    response = client.post("/api/v1/reviews/cards/card_pending_1/approve", json={})
+    assert response.status_code == 404
+    assert database.reviews == []
+
+
+def test_approved_document_is_discoverable_with_original_page(client, test_app):
+    _, database = test_app
+    discovery = DiscoveryRetrievalService(database)
+    reader = "reader@example.com"
+    assert discovery.search_approved_solutions(reader) == []
+
+    response = client.post("/api/v1/reviews/cards/card_pending_1/approve", json={})
+    assert response.status_code == 200
+    cards = discovery.search_approved_solutions(reader)
+    assert [card.card_id for card in cards] == ["card_pending_1"]
+    citation, = cards[0].citations
+    assert citation.document_name == "sample.pdf"
+    assert citation.page_number == 3
+    assert discovery.search_approved_solutions("outsider@example.com") == []
+
+
+def test_processing_queue_shows_only_authorized_uploads_without_cards(client, test_app):
+    _, db = test_app
+    db.admin_documents.add("doc_waiting")
+    db.upload_documents = [
+        ("doc_1", "existing.pdf", "ENRICHED"),
+        ("doc_waiting", "waiting.pdf", "DISCOVERED"),
+        ("doc_private", "private.pdf", "FAILED"),
+    ]
+    response = client.get("/api/v1/reviews/documents")
+    assert response.status_code == 200
+    assert response.json() == [
+        {"document_id": "doc_waiting", "document_name": "waiting.pdf", "status": "DISCOVERED"}
+    ]
+    queue = client.get("/api/v1/reviews/queue?status=PENDING")
+    assert queue.status_code == 200
+    assert [card["card_id"] for card in queue.json()["cards"]] == ["card_pending_1"]
+    assert queue.json()["documents"] == response.json()
+    assert client.get("/api/v1/reviews/queue?status=APPROVED").json()["documents"] == []
+
+
+def test_api_get_card_detail(client, test_app):
     """Verify retrieving complete card detail with grounded evidence."""
+    _, db = test_app
+    db.evidence[0]["ClaimType"] = "OLD_CITATION_LABEL"
     res = client.get("/api/v1/reviews/cards/card_pending_1")
     assert res.status_code == 200
     data = res.json()
     assert data["card_id"] == "card_pending_1"
     assert data["verification_status"] == "PENDING"
+    assert set(data["available_actions"]) == {"APPROVE", "REJECT", "REQUEST_CHANGES"}
     assert len(data["evidence_links"]) == 1
     ev = data["evidence_links"][0]
     assert ev["evidence_id"] == "ev_1"
+    assert ev["claim_type"] is None
     assert "sub-10ms" in ev["source_chunk_text"]
 
 
@@ -396,6 +521,23 @@ def test_api_reject_requires_comment(client):
     assert res_valid.json()["new_status"] == "REJECTED"
 
 
+def test_available_decisions_commit_and_preview_shows_audit(client, test_app):
+    _, db = test_app
+    base = "/api/v1/reviews/cards/card_pending_1"
+    decisions = [
+        ("request-changes", "CHANGES_REQUESTED"), ("approve", "APPROVED"),
+        ("revoke", "CHANGES_REQUESTED"), ("reject", "REJECTED"),
+    ]
+    for endpoint, expected in decisions:
+        response = client.post(f"{base}/{endpoint}", json={"comments": "Review test."})
+        assert response.status_code == 200
+        assert db.cards["card_pending_1"]["VerificationStatus"] == expected
+        assert client.get(base).json()["verification_status"] == expected
+    preview = client.get(base).json()
+    assert preview["available_actions"] == []
+    assert len(preview["review_history"]) == len(decisions)
+
+
 def test_api_concurrency_conflict_on_terminal_state(client):
     """Verify attempting to approve a rejected card raises 409 Conflict."""
     # First reject
@@ -425,6 +567,7 @@ def test_api_revoke_approved_card(client, test_app):
 def test_api_ui_dashboard_endpoint(client):
     """Verify GET /api/v1/reviews/ui serves the HTML review interface."""
     res = client.get("/api/v1/reviews/ui")
+    assert "script-src 'nonce-" in res.headers["content-security-policy"]
     assert res.status_code == 200
     assert "text/html" in res.headers.get("content-type", "")
     assert "Enterprise GraphRAG" in res.text

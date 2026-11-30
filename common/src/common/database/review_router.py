@@ -19,12 +19,15 @@ Security:
 - Client payloads CANNOT supply reviewer_id or reviewer_email.
 """
 
+import hashlib
 import json
 import logging
+import os
 from pathlib import Path
+from secrets import token_urlsafe
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
 from google.cloud import spanner
 
@@ -40,15 +43,19 @@ from common.database.review_service import (
     ReviewDecisionRequest,
     ReviewServiceError,
     SolutionCardReviewService,
+    VALID_TRANSITIONS,
 )
 from common.models.review_api import (
     EvidenceDetail,
     ReviewActionRequest,
     ReviewActionResponse,
+    ReviewQueue,
+    ReviewUploadProgress,
     SolutionCardReviewDetail,
     SolutionCardSummary,
 )
 from common.models.schema import VerificationStatus
+from common.rbac.rbac import get_upload_reviewers, resolve_principal_access
 
 logger = logging.getLogger("common.review_api")
 
@@ -61,30 +68,34 @@ router = APIRouter(prefix="/api/v1/reviews", tags=["Human Review"])
 
 
 def get_authenticated_reviewer(
-    x_authenticated_user_id: Annotated[str | None, Header(alias="X-Authenticated-User-Id")] = None,
-    x_authenticated_user_email: Annotated[str | None, Header(alias="X-Authenticated-User-Email")] = None,
-    x_authenticated_user_roles: Annotated[str | None, Header(alias="X-Authenticated-User-Roles")] = None,
+    request: Request,
+    response: Response,
 ) -> AuthenticatedReviewer:
-    """Extracts and verifies reviewer identity from the trusted gateway/auth context.
-
-    In production/IAP, Google Cloud Identity-Aware Proxy or API Gateway populates verified
-    assertion headers (e.g. X-Goog-Authenticated-User-Email, X-Goog-Authenticated-User-Id).
-    """
-    user_id = x_authenticated_user_id or "usr_default_reviewer"
-    user_email = x_authenticated_user_email or "reviewer@enterprise.com"
-
-    roles = tuple(r.strip() for r in (x_authenticated_user_roles or "reviewer").split(","))
-
+    """Use the identity verified by the ingestion service's authentication middleware."""
+    email = getattr(request.state, "authenticated_user_email", None)
+    if not isinstance(email, str) or not email:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    response.headers["Cache-Control"] = "no-store"
+    if request.method == "POST":
+        origin = request.headers.get("origin")
+        default_origin = str(request.base_url).rstrip("/")
+        if os.getenv("K_SERVICE") and default_origin.startswith("http://"):
+            default_origin = "https://" + default_origin.removeprefix("http://")
+        expected_origin = (os.getenv("PUBLIC_APP_ORIGIN") or default_origin).rstrip("/")
+        if request.headers.get("sec-fetch-site") == "cross-site" or (
+            origin is not None and origin != expected_origin
+        ):
+            raise HTTPException(status_code=403, detail="Cross-origin review request rejected")
     try:
+        email = email.lower()
         return AuthenticatedReviewer(
-            reviewer_id=user_id,
-            reviewer_email=user_email,
-            roles=roles,
+            reviewer_id="usr_" + hashlib.sha256(email.encode("utf-8")).hexdigest()[:32],
+            reviewer_email=email,
         )
     except AuthenticationContextError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Authentication failed: {exc}",
+            detail="Authentication required",
         ) from exc
 
 
@@ -107,6 +118,13 @@ def get_review_service(
     return SolutionCardReviewService(database=database)
 
 
+def get_reviewable_documents(
+    reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)],
+    database: Annotated[Any, Depends(get_spanner_database)],
+) -> list[str]:
+    return resolve_principal_access(reviewer.reviewer_email, database, required_level="ADMIN")
+
+
 # ============================================================================
 # REVIEW UI (WEB DASHBOARD)
 # ============================================================================
@@ -116,16 +134,31 @@ _TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "templates" / "review_ui.
 
 @router.get("/ui", response_class=HTMLResponse, tags=["Human Review UI"])
 def get_review_dashboard_ui(
+    document_ids: Annotated[list[str], Depends(get_reviewable_documents)],
     reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)],
 ) -> HTMLResponse:
     """Serves the Human Review Interface web dashboard."""
+    if not document_ids and reviewer.reviewer_email not in get_upload_reviewers():
+        raise HTTPException(status_code=403, detail="Document ADMIN access is required to review cards")
     if not _TEMPLATE_PATH.exists():
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Review UI template file not found.",
         )
     html_content = _TEMPLATE_PATH.read_text(encoding="utf-8")
-    return HTMLResponse(content=html_content)
+    nonce = token_urlsafe(24)
+    return HTMLResponse(
+        content=html_content.replace("{{ script_nonce }}", nonce),
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                "style-src 'unsafe-inline' https://fonts.googleapis.com; "
+                "font-src https://fonts.gstatic.com; img-src 'self' data:; "
+                "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+            ),
+        },
+    )
 
 
 # ============================================================================
@@ -133,24 +166,107 @@ def get_review_dashboard_ui(
 # ============================================================================
 
 
+@router.get("/queue", response_model=ReviewQueue)
+def get_review_queue(
+    reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)],
+    database: Annotated[Any, Depends(get_spanner_database)],
+    status_filter: Annotated[VerificationStatus | None, Query(alias="status")] = None,
+) -> ReviewQueue:
+    """Read the authorized cards and upload progress from one consistent snapshot."""
+    sql = """
+        WITH reviewable AS (
+            SELECT DocumentId FROM DocumentAccess
+            WHERE PrincipalId = @principal AND AccessLevel = 'ADMIN'
+        )
+        SELECT 0 AS Kind, sc.CardId, sc.DocumentId, d.FileName AS DocumentName,
+               sc.ProjectName, COALESCE(sc.VerificationStatus, 'DRAFT') AS CardStatus,
+               sc.OkfUri, (SELECT COUNT(*) FROM EvidenceLinks el
+                           WHERE el.CardId = sc.CardId AND el.DocumentId IN
+                                 (SELECT DocumentId FROM reviewable)) AS EvidenceCount,
+               CAST(NULL AS STRING) AS UploadStatus
+        FROM reviewable a JOIN SolutionCards sc ON sc.DocumentId = a.DocumentId
+        LEFT JOIN Documents d ON d.DocumentId = sc.DocumentId
+        WHERE @card_status IS NULL OR COALESCE(sc.VerificationStatus, 'DRAFT') = @card_status
+
+        UNION ALL
+
+        SELECT 1, CAST(NULL AS STRING), d.DocumentId, d.FileName, CAST(NULL AS STRING),
+               CAST(NULL AS STRING), CAST(NULL AS STRING), 0, d.Status
+        FROM reviewable a JOIN Documents d ON d.DocumentId = a.DocumentId
+        WHERE @include_uploads AND STARTS_WITH(d.DocumentId, 'doc_')
+          AND NOT EXISTS (SELECT 1 FROM SolutionCards sc WHERE sc.DocumentId = d.DocumentId)
+        ORDER BY Kind, DocumentName, DocumentId, CardId
+    """
+    queue = ReviewQueue()
+    with database.snapshot() as snapshot:
+        rows = snapshot.execute_sql(
+            sql,
+            params={
+                "principal": f"google:{reviewer.reviewer_email}",
+                "card_status": status_filter.value if status_filter else None,
+                "include_uploads": status_filter in (None, VerificationStatus.PENDING),
+            },
+            param_types={
+                "principal": spanner.param_types.STRING,
+                "card_status": spanner.param_types.STRING,
+                "include_uploads": spanner.param_types.BOOL,
+            },
+        )
+        for kind, card_id, doc_id, name, project, card_status, uri, count, upload_status in rows:
+            if kind == 0:
+                queue.cards.append(SolutionCardSummary(
+                    card_id=card_id, document_id=doc_id, document_name=name, project_name=project,
+                    verification_status=VerificationStatus(card_status), okf_uri=uri, evidence_count=count,
+                ))
+            else:
+                queue.documents.append(ReviewUploadProgress(
+                    document_id=doc_id, document_name=name, status=upload_status,
+                ))
+    return queue
+
+
+@router.get("/documents")
+def list_documents_without_cards(
+    document_ids: Annotated[list[str], Depends(get_reviewable_documents)],
+    database: Annotated[Any, Depends(get_spanner_database)],
+) -> list[dict[str, str | None]]:
+    """Show live processing or completion states for accessible uploads awaiting cards."""
+    if not document_ids:
+        return []
+    with database.snapshot() as snapshot:
+        rows = snapshot.execute_sql(
+            "SELECT d.DocumentId, d.FileName, d.Status FROM Documents d "
+            "WHERE d.DocumentId IN UNNEST(@document_ids) AND STARTS_WITH(d.DocumentId, 'doc_') "
+            "AND NOT EXISTS (SELECT 1 FROM SolutionCards sc WHERE sc.DocumentId = d.DocumentId) "
+            "ORDER BY d.FileName, d.DocumentId",
+            params={"document_ids": document_ids},
+            param_types={"document_ids": spanner.param_types.Array(spanner.param_types.STRING)},
+        )
+        return [{"document_id": row[0], "document_name": row[1], "status": row[2]} for row in rows]
+
+
 @router.get("/cards", response_model=list[SolutionCardSummary])
 def list_solution_cards(
+    document_ids: Annotated[list[str], Depends(get_reviewable_documents)],
     status_filter: Annotated[VerificationStatus | None, Query(alias="status")] = None,
     database: Annotated[Any, Depends(get_spanner_database)] = None,
-    reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)] = None,
 ) -> list[SolutionCardSummary]:
     """Lists reviewable SolutionCards with optional status filtering."""
+    if not document_ids:
+        return []
     sql = """
         SELECT sc.CardId, sc.DocumentId, d.FileName, sc.ProjectName, sc.VerificationStatus, sc.OkfUri,
-               (SELECT COUNT(1) FROM EvidenceLinks el WHERE el.CardId = sc.CardId) AS EvidenceCount
+               (SELECT COUNT(1) FROM EvidenceLinks el
+                WHERE el.CardId = sc.CardId AND el.DocumentId IN UNNEST(@document_ids)) AS EvidenceCount
         FROM SolutionCards sc
         LEFT JOIN Documents d ON sc.DocumentId = d.DocumentId
+        WHERE sc.DocumentId IN UNNEST(@document_ids)
     """
-    params = {}
-    param_types = {}
+    params = {"document_ids": document_ids}
+    param_types = {"document_ids": spanner.param_types.Array(spanner.param_types.STRING)}
 
     if status_filter:
-        sql += " WHERE sc.VerificationStatus = @status"
+        sql += " AND sc.VerificationStatus = @status"
         params["status"] = status_filter.value
         param_types["status"] = spanner.param_types.STRING
 
@@ -178,10 +294,12 @@ def list_solution_cards(
 @router.get("/cards/{card_id}", response_model=SolutionCardReviewDetail)
 def get_solution_card_detail(
     card_id: str,
+    reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)],
     database: Annotated[Any, Depends(get_spanner_database)] = None,
-    reviewer: Annotated[AuthenticatedReviewer, Depends(get_authenticated_reviewer)] = None,
 ) -> SolutionCardReviewDetail:
     """Retrieves full details of a SolutionCard including grounded EvidenceLinks and audit logs."""
+    preview_params = {"card_id": card_id, "principal": f"google:{reviewer.reviewer_email}"}
+    preview_types = {"card_id": spanner.param_types.STRING, "principal": spanner.param_types.STRING}
     with database.snapshot(multi_use=True) as snapshot:
         # 1. Fetch SolutionCard & Document
         card_sql = """
@@ -190,47 +308,55 @@ def get_solution_card_detail(
             FROM SolutionCards sc
             LEFT JOIN Documents d ON sc.DocumentId = d.DocumentId
             WHERE sc.CardId = @card_id
+              AND EXISTS (SELECT 1 FROM DocumentAccess a WHERE a.DocumentId = sc.DocumentId
+                          AND a.PrincipalId = @principal AND a.AccessLevel = 'ADMIN')
         """
         card_results = list(
             snapshot.execute_sql(
                 card_sql,
-                params={"card_id": card_id},
-                param_types={"card_id": spanner.param_types.STRING},
+                params=preview_params,
+                param_types=preview_types,
             )
         )
         if not card_results:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"SolutionCard '{card_id}' not found.",
+                detail="Solution card not found",
             )
 
         c = card_results[0]
 
         # 2. Fetch EvidenceLinks and joined EvidenceChunks
         ev_sql_with_claim = """
-            SELECT el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName, el.PageNumber, el.SlideNumber,
+            SELECT el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName,
+                   COALESCE(el.PageNumber, ec.PageNumber), COALESCE(el.SlideNumber, ec.SlideNumber),
                    ec.Modality, ec.TextContent, ec.SourceGcsUri, el.Note, el.ClaimType
             FROM EvidenceLinks el
             LEFT JOIN Documents d ON el.DocumentId = d.DocumentId
-            LEFT JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
+            LEFT JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId AND el.DocumentId = ec.DocumentId
             WHERE el.CardId = @card_id
+              AND EXISTS (SELECT 1 FROM DocumentAccess a WHERE a.DocumentId = el.DocumentId
+                          AND a.PrincipalId = @principal AND a.AccessLevel = 'ADMIN')
             ORDER BY el.ClaimType ASC, el.EvidenceId ASC
         """
         ev_sql_legacy = """
-            SELECT el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName, el.PageNumber, el.SlideNumber,
+            SELECT el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName,
+                   COALESCE(el.PageNumber, ec.PageNumber), COALESCE(el.SlideNumber, ec.SlideNumber),
                    ec.Modality, ec.TextContent, ec.SourceGcsUri, el.Note
             FROM EvidenceLinks el
             LEFT JOIN Documents d ON el.DocumentId = d.DocumentId
-            LEFT JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
+            LEFT JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId AND el.DocumentId = ec.DocumentId
             WHERE el.CardId = @card_id
+              AND EXISTS (SELECT 1 FROM DocumentAccess a WHERE a.DocumentId = el.DocumentId
+                          AND a.PrincipalId = @principal AND a.AccessLevel = 'ADMIN')
             ORDER BY el.EvidenceId ASC
         """
         try:
             ev_results = list(
                 snapshot.execute_sql(
                     ev_sql_with_claim,
-                    params={"card_id": card_id},
-                    param_types={"card_id": spanner.param_types.STRING},
+                    params=preview_params,
+                    param_types=preview_types,
                 )
             )
             has_claim_col = True
@@ -238,8 +364,8 @@ def get_solution_card_detail(
             ev_results = list(
                 snapshot.execute_sql(
                     ev_sql_legacy,
-                    params={"card_id": card_id},
-                    param_types={"card_id": spanner.param_types.STRING},
+                    params=preview_params,
+                    param_types=preview_types,
                 )
             )
             has_claim_col = False
@@ -256,7 +382,8 @@ def get_solution_card_detail(
                 source_chunk_text=r[7],
                 source_gcs_uri=r[8],
                 note=r[9],
-                claim_type=ClaimCategory(r[10]) if (has_claim_col and len(r) > 10 and r[10]) else None,
+                claim_type=next((claim for claim in ClaimCategory if claim.value == r[10]), None)
+                if has_claim_col and len(r) > 10 else None,
             )
             for r in ev_results
         ]
@@ -311,6 +438,7 @@ def get_solution_card_detail(
             okf_uri=c[9],
             evidence_links=evidence_list,
             review_history=reviews_list,
+            available_actions=[action for source, action in VALID_TRANSITIONS if source == (c[8] or "DRAFT")],
         )
 
 
@@ -336,7 +464,9 @@ def _execute_review_action(
     )
 
     try:
-        res = service.process_review(card_id=card_id, reviewer=reviewer, decision=decision)
+        res = service.process_review(
+            card_id=card_id, reviewer=reviewer, decision=decision, require_document_admin=True
+        )
         return ReviewActionResponse(
             card_id=res.card_id,
             review_id=res.review_id,

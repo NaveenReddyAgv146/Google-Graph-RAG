@@ -74,6 +74,13 @@ def _default_capabilities() -> AgentCapabilities:
         streaming=True,
         extensions=[
             AgentExtension(
+                uri="https://a2ui.org/a2a-extension/a2ui/v0.9",
+                params={"supportedCatalogIds": [
+                    "https://www.gstatic.com/vertexaisearch/a2ui/v0_9/"
+                    "gemini_enterprise_composite_catalog.json",
+                ]},
+            ),
+            AgentExtension(
                 uri=_ADK_AGENT_EXECUTOR_EXTENSION_URI,
                 description=("Ability to use the new agent executor implementation"),
             ),
