@@ -27,14 +27,13 @@ Tests:
 6. Plan Orchestration & Execution:
    - Dynamic resolution of dependent card IDs from actual previous results.
    - Preserves ToolContext and immutable principal identity.
-   - Timeout budget enforcement (15s).
+   - Retrieval continues through slower subtasks.
    - Empty retrieval handling returning grounded negative message.
 """
 
 import json
 from pathlib import Path
 import sys
-import time
 from unittest.mock import MagicMock, patch
 
 from google.adk.tools import ToolContext
@@ -64,11 +63,10 @@ from app.planning.models import (
 )
 from app.planning.orchestrator import (
     PlanExecutionResult,
-    PlanExecutionTimeoutError,
     PlanOrchestrator,
     PlanValidationError,
 )
-from app.planning.planner import QueryPlanner
+from app.planning.planner import QueryPlanner, SearchFocus
 
 
 # ============================================================================
@@ -534,30 +532,71 @@ def test_orchestrator_empty_result_handling(monkeypatch):
     assert "No human-approved solutions found" in result.message
 
 
-def test_orchestrator_timeout_budget_enforcement(monkeypatch):
-    """Verify orchestrator aborts with PlanExecutionTimeoutError when execution exceeds budget."""
-    import app.planning.orchestrator as orch_mod
+def test_sales_search_focus_preserves_full_request_for_synthesis(monkeypatch):
+    query = (
+        "I am meeting a retail operator tomorrow. Stores lose sales when inventory is unavailable. "
+        "Find an approved inventory visibility case and suggest two questions for the call."
+    )
+    planner = QueryPlanner(rewrite_search_queries=True)
+    rewrite = MagicMock(return_value=SearchFocus(
+        query="retail inventory visibility stock availability",
+        additional_query="store stockout inventory tracking",
+    ))
+    monkeypatch.setattr(planner, "_focus_search_query", rewrite)
 
-    def slow_tool(**kwargs):
-        time.sleep(0.1)
+    plan = planner.create_plan(query)
+
+    rewrite.assert_called_once_with(query)
+    assert plan.original_query == query
+    assert plan.subtasks[0].tool_args["query"] == "retail inventory visibility stock availability"
+    assert plan.subtasks[-1].tool_args["query"] == "store stockout inventory tracking"
+
+
+def test_search_focus_falls_back_when_model_output_is_invalid(monkeypatch):
+    from google import genai
+
+    client = MagicMock()
+    client.__enter__.return_value.models.generate_content.return_value.text = '{"query": ""}'
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: client)
+    query = "Find an approved case about reducing manual reconciliation and suggest questions for my meeting."
+
+    assert QueryPlanner()._focus_search_query(query).query == query
+
+
+def test_chat_continues_retrieval_after_old_deadline(monkeypatch):
+    from app.planning import orchestrator as orch_mod
+
+    elapsed = 0.0
+    monkeypatch.setattr(orch_mod, "time", MagicMock(monotonic=lambda: elapsed))
+    calls = []
+
+    def search(**kwargs):
+        nonlocal elapsed
+        calls.append("search")
+        elapsed += 20.0
         return json.dumps({"status": "success", "solutions": []})
 
-    monkeypatch.setattr(orch_mod, "search_approved_solutions", slow_tool)
+    def traverse(**kwargs):
+        nonlocal elapsed
+        calls.append("graph")
+        elapsed += 2.0
+        return json.dumps({"status": "success", "solutions": []})
 
-    # Set orchestrator timeout to 0.05 seconds
-    orchestrator = PlanOrchestrator(timeout_seconds=0.05)
+    monkeypatch.setattr(orch_mod, "search_approved_solutions", search)
+    monkeypatch.setattr(orch_mod, "traverse_technology_graph", traverse)
     plan = QueryPlan(
-        plan_id="plan_timeout_test",
-        original_query="slow query",
+        plan_id="slow_retrieval",
+        original_query="Find an approved architecture",
         intent=QueryIntent.SOLUTION_DISCOVERY,
         subtasks=[
-            RetrievalSubtask(task_id="task_1", description="1", tool_name=TargetToolName.SEARCH_APPROVED_SOLUTIONS, tool_args={"query": "1"}),
-            RetrievalSubtask(task_id="task_2", description="2", tool_name=TargetToolName.SEARCH_APPROVED_SOLUTIONS, tool_args={"query": "2"}),
-        ]
+            RetrievalSubtask(task_id="search", description="Search", tool_name=TargetToolName.SEARCH_APPROVED_SOLUTIONS, tool_args={"query": "architecture"}),
+            RetrievalSubtask(task_id="graph", description="Traverse", tool_name=TargetToolName.TRAVERSE_TECHNOLOGY_GRAPH, tool_args={"technology_name": "Cloud Spanner"}),
+        ],
     )
-
-    with pytest.raises(PlanExecutionTimeoutError, match="timed out"):
-        orchestrator.execute_plan(plan)
+    response = PlanOrchestrator().execute_plan_with_synthesis(plan)
+    assert calls == ["search", "graph"]
+    assert "No human-approved solutions" in response.summary
+    assert response.latency_ms == 22000
 
 
 # ============================================================================
@@ -701,36 +740,3 @@ def test_invariant2_failed_parent_output_skips_cleanly_without_inventing_id(monk
     assert result.subtask_results["task_2"]["status"] == "skipped"
     # Crucial: child tool was NEVER called with a fabricated ID
     mock_detail.assert_not_called()
-
-
-def test_invariant3_timeout_cancels_subsequent_tool_calls(monkeypatch):
-    """Invariant 3: Real deadline enforcement terminates timed-out operations and prevents subsequent calls."""
-    import app.planning.orchestrator as orch_mod
-
-    def slow_first_tool(**kwargs):
-        time.sleep(0.15)
-        return json.dumps({"status": "success", "solutions": []})
-
-    mock_second_tool = MagicMock()
-
-    monkeypatch.setattr(orch_mod, "search_approved_solutions", slow_first_tool)
-    monkeypatch.setattr(orch_mod, "traverse_technology_graph", mock_second_tool)
-
-    orchestrator = PlanOrchestrator(timeout_seconds=0.05)
-    plan = QueryPlan(
-        plan_id="plan_realtime_timeout",
-        original_query="query",
-        intent=QueryIntent.SOLUTION_DISCOVERY,
-        subtasks=[
-            RetrievalSubtask(task_id="task_1", description="Slow", tool_name=TargetToolName.SEARCH_APPROVED_SOLUTIONS, tool_args={"query": "q1"}),
-            RetrievalSubtask(task_id="task_2", description="Should never run", tool_name=TargetToolName.TRAVERSE_TECHNOLOGY_GRAPH, tool_args={"technology_name": "Cloud Spanner"}),
-        ],
-        execution_budget_seconds=0.05,
-    )
-
-    with pytest.raises(PlanExecutionTimeoutError, match="timed out"):
-        orchestrator.execute_plan(plan)
-
-    # Invariant 3: No additional calls after timeout!
-    mock_second_tool.assert_not_called()
-

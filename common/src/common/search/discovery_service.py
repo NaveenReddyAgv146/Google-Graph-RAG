@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
+from google.api_core.exceptions import InvalidArgument
 from google.cloud import spanner
 from pydantic import BaseModel, Field
 
@@ -82,6 +83,70 @@ class DiscoveryRetrievalService:
 
     def __init__(self, database=None):
         self._database = database
+
+    @staticmethod
+    def _load_citations(snapshot, card_ids: list[str], authorized_doc_ids: list[str] | None) -> dict[str, list[GroundedCitation]]:
+        """Load authorized evidence from the same source for both SQL and graph retrieval."""
+        query = """
+            SELECT el.CardId, el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName,
+                   COALESCE(el.PageNumber, ec.PageNumber) AS page_number,
+                   COALESCE(el.SlideNumber, ec.SlideNumber) AS slide_number,
+                   ec.Modality, ec.TextContent, el.Note {claim_column}
+            FROM EvidenceLinks el
+            JOIN Documents d ON el.DocumentId = d.DocumentId
+            JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId AND el.DocumentId = ec.DocumentId
+            WHERE el.CardId IN UNNEST(@card_ids)
+        """
+        params = {"card_ids": card_ids}
+        types = {"card_ids": spanner.param_types.Array(spanner.param_types.STRING)}
+        if authorized_doc_ids is not None:
+            query += " AND el.DocumentId IN UNNEST(@evidence_doc_ids)"
+            params["evidence_doc_ids"] = authorized_doc_ids
+            types["evidence_doc_ids"] = spanner.param_types.Array(spanner.param_types.STRING)
+        query += " ORDER BY el.CardId, page_number, slide_number, el.EvidenceId"
+
+        try:
+            rows = list(snapshot.execute_sql(
+                query.format(claim_column=", el.ClaimType"), params=params, param_types=types,
+            ))
+        except InvalidArgument as exc:
+            if "claimtype" not in exc.message.casefold() or "not found" not in exc.message.casefold():
+                raise
+            rows = list(snapshot.execute_sql(
+                query.format(claim_column=""), params=params, param_types=types,
+            ))
+
+        citations: dict[str, list[GroundedCitation]] = {card_id: [] for card_id in card_ids}
+        allowed = set(authorized_doc_ids) if authorized_doc_ids is not None else None
+        for row in rows:
+            if allowed is not None and row[3] not in allowed:
+                continue
+            citations[row[0]].append(GroundedCitation(
+                evidence_id=row[1], chunk_id=row[2], document_id=row[3], document_name=row[4],
+                page_number=row[5], slide_number=row[6], modality=row[7] or "TEXT",
+                source_chunk_text=row[8], note=row[9], claim_type=row[10] if len(row) > 10 else None,
+            ))
+        return citations
+
+    @staticmethod
+    def _load_technologies(snapshot, card_ids: list[str]) -> dict[str, list[str]]:
+        query = """
+            SELECT sst.CardId, t.Name
+            FROM SolutionSupportsTech sst
+            JOIN Technologies t ON sst.TechId = t.TechId
+            WHERE sst.CardId IN UNNEST(@card_ids)
+            ORDER BY t.Name ASC
+        """
+        rows = snapshot.execute_sql(
+            query,
+            params={"card_ids": card_ids},
+            param_types={"card_ids": spanner.param_types.Array(spanner.param_types.STRING)},
+        )
+        by_card: dict[str, list[str]] = {card_id: [] for card_id in card_ids}
+        for card_id, name in rows:
+            if name:
+                by_card[card_id].append(name)
+        return by_card
 
     def search_approved_solutions(
         self,
@@ -151,64 +216,9 @@ class DiscoveryRetrievalService:
 
             card_ids = [r[0] for r in card_rows]
 
-            # 2. Retrieve Grounded Evidence Citations
-            ev_query_with_claim = """
-                SELECT el.CardId, el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName,
-                       el.PageNumber, el.SlideNumber, ec.Modality, ec.TextContent, el.Note, el.ClaimType
-                FROM EvidenceLinks el
-                JOIN Documents d ON el.DocumentId = d.DocumentId
-                JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
-                WHERE el.CardId IN UNNEST(@card_ids)
-                ORDER BY el.CardId, el.EvidenceId
-            """
-            ev_query_legacy = """
-                SELECT el.CardId, el.EvidenceId, el.ChunkId, el.DocumentId, d.FileName,
-                       el.PageNumber, el.SlideNumber, ec.Modality, ec.TextContent, el.Note
-                FROM EvidenceLinks el
-                JOIN Documents d ON el.DocumentId = d.DocumentId
-                JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
-                WHERE el.CardId IN UNNEST(@card_ids)
-                ORDER BY el.CardId, el.EvidenceId
-            """
-            ev_params = {"card_ids": card_ids}
-            ev_types = {"card_ids": spanner.param_types.Array(spanner.param_types.STRING)}
+            citations_by_card = self._load_citations(snapshot, card_ids, authorized_doc_ids)
 
-            try:
-                ev_rows = list(snapshot.execute_sql(ev_query_with_claim, params=ev_params, param_types=ev_types))
-                has_claim_type = True
-            except Exception:
-                ev_rows = list(snapshot.execute_sql(ev_query_legacy, params=ev_params, param_types=ev_types))
-                has_claim_type = False
-
-            citations_by_card: dict[str, list[GroundedCitation]] = {cid: [] for cid in card_ids}
-            for er in ev_rows:
-                citations_by_card[er[0]].append(
-                    GroundedCitation(
-                        evidence_id=er[1],
-                        chunk_id=er[2],
-                        document_id=er[3],
-                        document_name=er[4],
-                        page_number=er[5],
-                        slide_number=er[6],
-                        modality=er[7] or "TEXT",
-                        source_chunk_text=er[8],
-                        note=er[9],
-                        claim_type=er[10] if (has_claim_type and len(er) > 10) else None,
-                    )
-                )
-
-            # 3. Retrieve Associated Technologies
-            tech_query = """
-                SELECT sst.CardId, t.Name
-                FROM SolutionSupportsTech sst
-                JOIN Technologies t ON sst.TechId = t.TechId
-                WHERE sst.CardId IN UNNEST(@card_ids)
-                ORDER BY t.Name ASC
-            """
-            tech_rows = list(snapshot.execute_sql(tech_query, params=ev_params, param_types=ev_types))
-            tech_by_card: dict[str, list[str]] = {cid: [] for cid in card_ids}
-            for tr in tech_rows:
-                tech_by_card[tr[0]].append(tr[1])
+            tech_by_card = self._load_technologies(snapshot, card_ids)
 
             # 4. Filter by tech_id if requested
             results = []
@@ -342,66 +352,10 @@ class DiscoveryRetrievalService:
 
             approved_cids = [r[0] for r in card_rows]
 
-            # Step 3: Retrieve Grounded Citations for approved cards
-            ev_query_with_claim = """
-                SELECT el.CardId, el.EvidenceId, el.ChunkId, ec.DocumentId, d.FileName,
-                       ec.PageNumber, ec.SlideNumber, ec.Modality, ec.ChunkText, el.Note, el.ClaimType
-                FROM EvidenceLinks el
-                JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
-                JOIN Documents d ON ec.DocumentId = d.DocumentId
-                WHERE el.CardId IN UNNEST(@card_ids)
-                ORDER BY ec.PageNumber ASC, ec.SlideNumber ASC
-            """
-            ev_query_legacy = """
-                SELECT el.CardId, el.EvidenceId, el.ChunkId, ec.DocumentId, d.FileName,
-                       ec.PageNumber, ec.SlideNumber, ec.Modality, ec.ChunkText, el.Note
-                FROM EvidenceLinks el
-                JOIN EvidenceChunks ec ON el.ChunkId = ec.ChunkId
-                JOIN Documents d ON ec.DocumentId = d.DocumentId
-                WHERE el.CardId IN UNNEST(@card_ids)
-                ORDER BY ec.PageNumber ASC, ec.SlideNumber ASC
-            """
-            ev_params = {"card_ids": approved_cids}
-            ev_types = {"card_ids": spanner.param_types.Array(spanner.param_types.STRING)}
+            citations_by_card = self._load_citations(snapshot, approved_cids, authorized_doc_ids)
 
-            try:
-                ev_rows = list(snapshot.execute_sql(ev_query_with_claim, params=ev_params, param_types=ev_types))
-                has_claim_type = True
-            except Exception:
-                ev_rows = list(snapshot.execute_sql(ev_query_legacy, params=ev_params, param_types=ev_types))
-                has_claim_type = False
-
-            citations_by_card: dict[str, list[GroundedCitation]] = {cid: [] for cid in approved_cids}
-            for er in ev_rows:
-                cid = er[0]
-                citations_by_card[cid].append(
-                    GroundedCitation(
-                        evidence_id=er[1],
-                        chunk_id=er[2],
-                        document_id=er[3],
-                        document_name=er[4],
-                        page_number=er[5],
-                        slide_number=er[6],
-                        modality=er[7] or "TEXT",
-                        source_chunk_text=er[8],
-                        note=er[9],
-                        claim_type=er[10] if (has_claim_type and len(er) > 10) else None,
-                    )
-                )
-
-            # Step 4: Union with full technology list from SolutionSupportsTech
-            tech_query = """
-                SELECT sst.CardId, t.Name
-                FROM SolutionSupportsTech sst
-                JOIN Technologies t ON sst.TechId = t.TechId
-                WHERE sst.CardId IN UNNEST(@card_ids)
-                ORDER BY t.Name ASC
-            """
-            tech_rows = list(snapshot.execute_sql(tech_query, params=ev_params, param_types=ev_types))
-            for tr in tech_rows:
-                cid, tname = tr[0], tr[1]
-                if cid in card_to_techs and tname:
-                    card_to_techs[cid].add(tname)
+            for card_id, technologies in self._load_technologies(snapshot, approved_cids).items():
+                card_to_techs[card_id].update(technologies)
 
             # Step 5: Assemble and strictly revalidate
             results = []

@@ -50,6 +50,16 @@
       align-items: center;
       gap: 0.5rem;
     }
+    .queue-toolbar { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
+    #refreshQueue { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 0.4rem 0.75rem; cursor: pointer; }
+    #queueStatus, #reviewFeedback { color: var(--text-muted); font-size: 0.85rem; }
+    #reviewFeedback:not(:empty) { margin-bottom: 0.75rem; }
+    @media (max-width: 760px) {
+      body { flex-direction: column; }
+      #sidebar { width: 100%; min-width: 0; height: 40dvh; border-right: 0; border-bottom: 1px solid var(--border); }
+      #main { min-height: 0; min-width: 0; }
+      .filters select, .filters input { min-width: 0; }
+    }
     .filters {
       display: flex;
       gap: 0.5rem;
@@ -88,6 +98,11 @@
       box-shadow: 0 0 0 1px var(--primary);
     }
     .card-item-title {
+      background: transparent;
+      border: 0;
+      color: inherit;
+      padding: 0;
+      text-align: left;
       font-weight: 600;
       font-size: 0.95rem;
       margin-bottom: 0.35rem;
@@ -118,6 +133,7 @@
     .badge-rejected { background: rgba(239, 68, 68, 0.2); color: var(--danger); border: 1px solid var(--danger); }
     .badge-draft { background: rgba(148, 163, 184, 0.2); color: var(--text-muted); border: 1px solid var(--border); }
     .badge-changes { background: rgba(56, 189, 248, 0.2); color: var(--primary); border: 1px solid var(--primary); }
+    .badge-changes_requested { background: rgba(56, 189, 248, 0.2); color: var(--primary); border: 1px solid var(--primary); }
 
     /* Main Review Pane */
     #main {
@@ -170,6 +186,9 @@
       justify-content: space-between;
     }
     .field-edit-link {
+      background: transparent;
+      border: 0;
+      padding: 0;
       color: var(--primary);
       cursor: pointer;
       font-size: 0.75rem;
@@ -301,8 +320,12 @@
   <div id="sidebar">
     <div class="sidebar-header">
       <h1>🛡️ Knowledge Review</h1>
+      <div class="queue-toolbar">
+        <button type="button" id="refreshQueue">Refresh</button>
+        <div id="queueStatus" role="status"></div>
+      </div>
       <div class="filters">
-        <select id="statusFilter" onchange="fetchQueue()">
+        <select id="statusFilter">
           <option value="">All Statuses</option>
           <option value="PENDING" selected>Pending Review</option>
           <option value="APPROVED">Approved</option>
@@ -310,7 +333,7 @@
           <option value="CHANGES_REQUESTED">Changes Requested</option>
           <option value="DRAFT">Legacy Draft</option>
         </select>
-        <input type="text" id="searchInput" placeholder="Filter by project/doc..." oninput="filterCardsLocally()">
+        <input type="text" id="searchInput" placeholder="Filter by project/doc...">
       </div>
     </div>
     <div class="queue-list" id="queueList">
@@ -320,6 +343,7 @@
 
   <!-- MAIN DETAIL & ACTIONS -->
   <div id="main">
+    <div id="reviewFeedback" role="status"></div>
     <div id="emptyState" class="empty-state">
       <svg width="48" height="48" fill="none" viewBox="0 0 24 24" stroke="currentColor">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
@@ -342,7 +366,7 @@
         <div class="field-group">
           <div class="field-label">
             <span>Project Name</span>
-            <span class="field-edit-link" onclick="toggleEdit('project_name')">Edit</span>
+            <button type="button" class="field-edit-link" data-edit-field="project_name">Edit</button>
           </div>
           <div id="val_project_name" class="field-value"></div>
           <input type="text" id="input_project_name" class="field-input" style="display: none;">
@@ -351,7 +375,7 @@
         <div class="field-group">
           <div class="field-label">
             <span>Business Problem</span>
-            <span class="field-edit-link" onclick="toggleEdit('business_problem')">Edit</span>
+            <button type="button" class="field-edit-link" data-edit-field="business_problem">Edit</button>
           </div>
           <div id="val_business_problem" class="field-value"></div>
           <textarea id="input_business_problem" class="field-input" rows="3" style="display: none;"></textarea>
@@ -360,7 +384,7 @@
         <div class="field-group">
           <div class="field-label">
             <span>Proposed Solution</span>
-            <span class="field-edit-link" onclick="toggleEdit('proposed_solution')">Edit</span>
+            <button type="button" class="field-edit-link" data-edit-field="proposed_solution">Edit</button>
           </div>
           <div id="val_proposed_solution" class="field-value"></div>
           <textarea id="input_proposed_solution" class="field-input" rows="3" style="display: none;"></textarea>
@@ -369,7 +393,7 @@
         <div class="field-group">
           <div class="field-label">
             <span>Implemented Solution</span>
-            <span class="field-edit-link" onclick="toggleEdit('implemented_solution')">Edit</span>
+            <button type="button" class="field-edit-link" data-edit-field="implemented_solution">Edit</button>
           </div>
           <div id="val_implemented_solution" class="field-value"></div>
           <textarea id="input_implemented_solution" class="field-input" rows="3" style="display: none;"></textarea>
@@ -378,7 +402,7 @@
         <div class="field-group">
           <div class="field-label">
             <span>Outcome</span>
-            <span class="field-edit-link" onclick="toggleEdit('outcome')">Edit</span>
+            <button type="button" class="field-edit-link" data-edit-field="outcome">Edit</button>
           </div>
           <div id="val_outcome" class="field-value"></div>
           <textarea id="input_outcome" class="field-input" rows="3" style="display: none;"></textarea>
@@ -408,39 +432,154 @@
     </div>
   </div>
 
-  <script>
+  <script nonce="{{ script_nonce }}">
     let currentCards = [];
+    let currentDocuments = [];
     let activeCard = null;
     let modifiedFields = {};
+    let queueRequest = 0;
+    let queueTimer;
+    let queueSignature;
+    let previewRequest = 0;
+    let savingDecision = false;
+    let lastDecision = null;
 
-    async function fetchQueue() {
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function statusBadge(status) {
+      return element("span", "badge badge-" + status.toLowerCase(), status);
+    }
+
+    async function readJson(url) {
+      const response = await fetch(url, {cache: "no-store"});
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      return response.json();
+    }
+
+    async function fetchQueue({background = false} = {}) {
+      clearTimeout(queueTimer);
       const status = document.getElementById("statusFilter").value;
-      const url = status ? `/api/v1/reviews/cards?status=${status}` : `/api/v1/reviews/cards`;
+      const request = ++queueRequest;
+      const feedback = document.getElementById("queueStatus");
+      if (!background) feedback.textContent = "Refreshing…";
       try {
-        const res = await fetch(url);
-        currentCards = await res.json();
-        renderQueue(currentCards);
+        const query = status ? "?" + new URLSearchParams({status}) : "";
+        const {cards, documents} = await readJson("/api/v1/reviews/queue" + query);
+        if (request !== queueRequest) return;
+        const signature = JSON.stringify([cards, documents]);
+        if (signature !== queueSignature) {
+          queueSignature = signature;
+          currentCards = cards;
+          currentDocuments = documents;
+          filterCardsLocally();
+        }
+        feedback.textContent = "Updated " + new Date().toLocaleTimeString();
       } catch (err) {
-        document.getElementById("queueList").innerHTML = `<div style="color: var(--danger); padding: 1rem;">Failed to load queue: ${err.message}</div>`;
+        if (request === queueRequest) feedback.textContent = "Failed to refresh: " + err.message;
+      } finally {
+        if (request === queueRequest && !document.hidden && (!status || status === "PENDING")) {
+          const active = currentDocuments.some(item => ["DISCOVERED", "ENRICHING"].includes(item.status));
+          queueTimer = setTimeout(() => fetchQueue({background: true}), active ? 10000 : 30000);
+        }
       }
     }
 
-    function renderQueue(cards) {
+    async function selectDocument(item) {
+      previewRequest++;
+      activeCard = null;
+      document.getElementById("emptyState").style.display = "none";
+      document.getElementById("detailView").style.display = "none";
+      const feedback = document.getElementById("reviewFeedback");
+      const statusDescriptions = {
+        DISCOVERED: "Uploaded to GCS and registered in Spanner. Queued for Document AI extraction and enrichment.",
+        EXTRACTION_COMPLETED: "PDF layout and text chunks have been extracted. Awaiting Phase 3C Enrichment (embeddings + SolutionCard generation).",
+        PROCESSED: "PDF layout and text chunks have been extracted. Awaiting Phase 3C Enrichment (embeddings + SolutionCard generation).",
+        ENRICHING: "Enrichment is currently in progress (generating embeddings and extracting SolutionCards).",
+        ENRICHED: "Enrichment completed, but no SolutionCard was generated for this document.",
+        BATCH_REQUIRED: "This PDF exceeded synchronous Document AI page/size limits and requires batch processing.",
+        PUBLISH_FAILED: "Upload notification to Pub/Sub failed. Needs reconciliation.",
+        FAILED: "Processing failed during ingestion or enrichment."
+      };
+      const desc = statusDescriptions[item.status] || "Awaiting pipeline processing.";
+      let docPreview = document.getElementById("docPreviewCard");
+      if (!docPreview) {
+        docPreview = document.createElement("div");
+        docPreview.id = "docPreviewCard";
+        docPreview.className = "detail-card";
+        document.getElementById("main").appendChild(docPreview);
+      }
+      docPreview.style.display = "block";
+      docPreview.replaceChildren();
+
+      const header = element("div", "detail-header");
+      const left = element("div", "detail-header-left");
+      left.append(
+        element("h2", "", item.document_name || item.document_id),
+        element("div", "card-item-doc", "Document ID: " + item.document_id)
+      );
+      header.append(left, statusBadge(item.status || "DISCOVERED"));
+
+      const group = element("div", "field-group");
+      const label = element("div", "field-label");
+      label.append(element("span", "", "Pipeline Status"));
+      group.append(label, element("div", "field-value", desc));
+
+      docPreview.append(header, group);
+      feedback.textContent = "";
+      renderQueue(
+        currentCards.filter(c => {
+          const q = document.getElementById("searchInput").value.toLowerCase();
+          return (c.project_name && c.project_name.toLowerCase().includes(q)) ||
+            (c.document_name && c.document_name.toLowerCase().includes(q)) ||
+            c.card_id.toLowerCase().includes(q);
+        }),
+        currentDocuments.filter(d => {
+          const q = document.getElementById("searchInput").value.toLowerCase();
+          const st = document.getElementById("statusFilter").value;
+          return (!st || st === "PENDING") && [d.document_name, d.document_id].some(v => v?.toLowerCase().includes(q));
+        }),
+        item.document_id
+      );
+    }
+
+    function renderQueue(cards, documents, activeDocId = null) {
       const list = document.getElementById("queueList");
-      if (!cards.length) {
-        list.innerHTML = `<div style="text-align: center; color: var(--text-muted); padding: 2rem;">No cards found.</div>`;
+      list.replaceChildren();
+      if (!cards.length && !documents.length) {
+        list.textContent = "No matching cards or uploads.";
         return;
       }
-      list.innerHTML = cards.map(c => `
-        <div class="card-item ${activeCard && activeCard.card_id === c.card_id ? 'active' : ''}" onclick="selectCard('${c.card_id}')">
-          <div class="card-item-title">${c.project_name || 'Untitled Solution'}</div>
-          <div class="card-item-doc">${c.document_name || c.document_id}</div>
-          <div class="card-item-meta">
-            <span class="badge badge-${c.verification_status.toLowerCase()}">${c.verification_status}</span>
-            <span style="color: var(--text-muted);">Evidence: ${c.evidence_count}</span>
-          </div>
-        </div>
-      `).join("");
+      const documentStatuses = {
+        DISCOVERED: "Queued for processing", EXTRACTION_COMPLETED: "Extracted · awaiting enrichment",
+        PROCESSED: "Extracted · awaiting enrichment", ENRICHING: "Enrichment in progress",
+        ENRICHED: "Complete · no review card",
+        BATCH_REQUIRED: "Batch processing required", PUBLISH_FAILED: "Upload notification failed",
+        FAILED: "Processing failed"
+      };
+      for (const card of cards) {
+        const selected = activeCard?.card_id === card.card_id;
+        const row = element("div", selected ? "card-item active" : "card-item");
+        const select = element("button", "card-item-title", card.project_name || "Untitled Solution");
+        select.type = "button";
+        row.addEventListener("click", () => selectCard(card.card_id));
+        const meta = element("div", "card-item-meta");
+        meta.append(statusBadge(card.verification_status), element("span", "", "Evidence: " + card.evidence_count));
+        row.append(select, element("div", "card-item-doc", card.document_name || card.document_id), meta);
+        list.append(row);
+      }
+      for (const item of documents) {
+        const selected = activeDocId === item.document_id;
+        const row = element("div", selected ? "card-item active" : "card-item");
+        row.addEventListener("click", () => selectDocument(item));
+        row.append(element("div", "card-item-title", item.document_name || item.document_id),
+          element("div", "card-item-doc", documentStatuses[item.status] || item.status || "Awaiting processing"));
+        list.append(row);
+      }
     }
 
     function filterCardsLocally() {
@@ -450,18 +589,39 @@
         (c.document_name && c.document_name.toLowerCase().includes(q)) ||
         c.card_id.toLowerCase().includes(q)
       );
-      renderQueue(filtered);
+      const status = document.getElementById("statusFilter").value;
+      const documents = !status || status === "PENDING" ? currentDocuments.filter(item =>
+        [item.document_name, item.document_id].some(value => value?.toLowerCase().includes(q))
+      ) : [];
+      renderQueue(filtered, documents);
     }
 
     async function selectCard(cardId) {
+      const request = ++previewRequest;
+      const feedback = document.getElementById("reviewFeedback");
+      activeCard = null;
+      const docPreview = document.getElementById("docPreviewCard");
+      if (docPreview) docPreview.style.display = "none";
+      document.getElementById("emptyState").style.display = "none";
+      document.getElementById("detailView").style.display = "none";
+      feedback.textContent = "Loading preview…";
       try {
-        const res = await fetch(`/api/v1/reviews/cards/${cardId}`);
-        activeCard = await res.json();
+        const data = await readJson(`/api/v1/reviews/cards/${encodeURIComponent(cardId)}`);
+        if (request !== previewRequest) return;
+        // Normalise: some API versions wrap in a 'card' key; others return flat
+        activeCard = data.card || data;
+        // Ensure array fields exist so renderDetail never throws
+        if (!Array.isArray(activeCard.evidence_links)) activeCard.evidence_links = [];
+        if (!Array.isArray(activeCard.review_history)) activeCard.review_history = [];
         modifiedFields = {};
+        document.getElementById("reviewComment").value = "";
         renderDetail(activeCard);
-        renderQueue(currentCards);
+        feedback.textContent = "";
+        filterCardsLocally();
       } catch (err) {
-        alert("Failed to fetch card details: " + err.message);
+        if (request === previewRequest) {
+          feedback.textContent = "Could not load preview: " + err.message;
+        }
       }
     }
 
@@ -471,7 +631,7 @@
 
       document.getElementById("cardTitle").innerText = card.project_name || "Untitled Solution";
       document.getElementById("cardDocInfo").innerText = `${card.document_name || card.document_id} | ID: ${card.card_id}`;
-      document.getElementById("cardStatusBadge").innerHTML = `<span class="badge badge-${card.verification_status.toLowerCase()}">${card.verification_status}</span>`;
+      document.getElementById("cardStatusBadge").replaceChildren(statusBadge(card.verification_status));
 
       // Set values and reset edit inputs
       const fields = ["project_name", "business_problem", "proposed_solution", "implemented_solution", "outcome"];
@@ -479,58 +639,61 @@
         const val = card[f] || "<None provided>";
         document.getElementById(`val_${f}`).innerText = val;
         document.getElementById(`val_${f}`).style.display = "block";
+        document.getElementById(`val_${f}`).style.borderColor = "";
         const input = document.getElementById(`input_${f}`);
         input.value = card[f] || "";
         input.style.display = "none";
       });
 
-      // Evidence list
-      document.getElementById("evidenceCount").innerText = card.evidence_links.length;
-      const evList = document.getElementById("evidenceList");
-      if (!card.evidence_links.length) {
-        evList.innerHTML = `<div style="color: var(--text-muted); font-size: 0.9rem;">No grounded citations linked to this card.</div>`;
-      } else {
-        evList.innerHTML = card.evidence_links.map(e => `
-          <div class="evidence-card">
-            <div class="evidence-meta">
-              <span><b>Doc:</b> ${e.document_name || e.document_id} ${e.slide_number ? '| Slide ' + e.slide_number : ''} ${e.page_number ? '| Page ' + e.page_number : ''}</span>
-              <span>Modality: ${e.modality || 'TEXT'}</span>
-            </div>
-            <div class="evidence-quote">"${e.source_chunk_text || e.note || 'No verbatim text'}"</div>
-            ${e.note ? `<div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem;">Citation Note: ${e.note}</div>` : ''}
-          </div>
-        `).join("");
+      document.getElementById("evidenceCount").textContent = card.evidence_links.length;
+      const evidenceList = document.getElementById("evidenceList");
+      evidenceList.replaceChildren();
+      for (const evidence of card.evidence_links) {
+        const row = element("div", "evidence-card");
+        const doc = evidence.document_name || evidence.document_id;
+        const anchor = evidence.slide_number ? " | Slide " + evidence.slide_number :
+          evidence.page_number ? " | Page " + evidence.page_number : "";
+        const meta = element("div", "evidence-meta");
+        meta.append(element("span", "", "Doc: " + doc + anchor),
+                    element("span", "", "Modality: " + (evidence.modality || "TEXT")));
+        row.append(meta, element("div", "evidence-quote", evidence.source_chunk_text || evidence.note || "No verbatim text"));
+        if (evidence.note) row.append(element("div", "", "Citation Note: " + evidence.note));
+        evidenceList.append(row);
       }
+      if (!card.evidence_links.length) evidenceList.textContent = "No grounded citations linked to this card.";
 
-      // Action buttons based on status
-      const btnRow = document.getElementById("actionButtons");
-      if (card.verification_status === "REJECTED") {
-        btnRow.innerHTML = `<span style="color: var(--danger); font-size: 0.9rem;">Card is in terminal REJECTED state and cannot be reactivated.</span>`;
-      } else if (card.verification_status === "APPROVED") {
-        btnRow.innerHTML = `<button class="btn-revoke" onclick="submitDecision('revoke')">Revoke Approval</button>`;
-      } else {
-        btnRow.innerHTML = `
-          <button class="btn-changes" onclick="submitDecision('request-changes')">Request Changes</button>
-          <button class="btn-reject" onclick="submitDecision('reject')">Reject</button>
-          <button class="btn-approve" onclick="submitDecision('approve')">Approve</button>
-        `;
+      const actions = document.getElementById("actionButtons");
+      actions.replaceChildren();
+      const choices = {
+        REQUEST_CHANGES: ["request-changes", "changes", "Request Changes"],
+        REJECT: ["reject", "reject", "Reject"], APPROVE: ["approve", "approve", "Approve"],
+        REVOKE: ["revoke", "revoke", "Revoke Approval"]
+      };
+      for (const key of card.available_actions || []) {
+        if (choices[key]) {
+          const [action, cssClass, label] = choices[key];
+          const button = element("button", "btn-" + cssClass, label);
+          button.type = "button";
+          button.addEventListener("click", () => submitDecision(action));
+          actions.append(button);
+        }
       }
+      if (!actions.children.length) actions.textContent = "No review actions available.";
 
-      // Audit list
-      const auditContainer = document.getElementById("auditList");
-      if (!card.review_history.length) {
-        auditContainer.innerHTML = `<div style="color: var(--text-muted); font-size: 0.85rem;">No review actions recorded yet.</div>`;
-      } else {
-        auditContainer.innerHTML = card.review_history.map(r => `
-          <div class="audit-item">
-            <div class="audit-header">
-              <span><b>${r.reviewer_email}</b> performed <b>${r.action}</b> (${r.previous_status} &rarr; ${r.new_status})</span>
-              <span>${r.reviewed_at}</span>
-            </div>
-            ${r.comments ? `<div class="audit-comment">"${r.comments}"</div>` : ''}
-          </div>
-        `).join("");
+      const audit = document.getElementById("auditList");
+      audit.replaceChildren();
+      for (const review of card.review_history) {
+        const row = element("div", "audit-item");
+        const header = element("div", "audit-header");
+        header.append(
+          element("span", "", `${review.reviewer_email} performed ${review.action} (${review.previous_status} → ${review.new_status})`),
+          element("span", "", review.reviewed_at),
+        );
+        row.append(header);
+        if (review.comments) row.append(element("div", "audit-comment", review.comments));
+        audit.append(row);
       }
+      if (!card.review_history.length) audit.textContent = "No review actions recorded yet.";
     }
 
     function toggleEdit(fieldName) {
@@ -547,12 +710,17 @@
           modifiedFields[fieldName] = input.value;
           valDiv.innerText = input.value + " (Edited)";
           valDiv.style.borderColor = "var(--primary)";
+        } else {
+          delete modifiedFields[fieldName];
+          valDiv.textContent = activeCard[fieldName] || "<None provided>";
+          valDiv.style.borderColor = "";
         }
       }
     }
 
     async function submitDecision(actionEndpoint) {
-      if (!activeCard) return;
+      if (!activeCard || savingDecision) return;
+      const cardId = activeCard.card_id;
 
       const comment = document.getElementById("reviewComment").value.trim();
       if ((actionEndpoint === "reject" || actionEndpoint === "request-changes" || actionEndpoint === "revoke") && !comment) {
@@ -563,8 +731,9 @@
       // Flush any open input field edits
       ["project_name", "business_problem", "proposed_solution", "implemented_solution", "outcome"].forEach(f => {
         const input = document.getElementById(`input_${f}`);
-        if (input && input.style.display !== "none" && input.value !== (activeCard[f] || "")) {
-          modifiedFields[f] = input.value;
+        if (input && input.style.display !== "none") {
+          if (input.value === (activeCard[f] || "")) delete modifiedFields[f];
+          else modifiedFields[f] = input.value;
         }
       });
 
@@ -577,12 +746,19 @@
       const payload = {
         comments: comment,
         field_edits: fieldEdits,
-        client_metadata: { source: "web_ui" },
-        idempotency_key: "web_" + Date.now() + "_" + Math.random().toString(36).substring(7)
+        client_metadata: { source: "web_ui" }
       };
+      const decision = JSON.stringify([cardId, actionEndpoint, payload]);
+      if (lastDecision?.signature !== decision) {
+        lastDecision = {signature: decision, key: "web_" + crypto.randomUUID()};
+      }
+      payload.idempotency_key = lastDecision.key;
 
+      savingDecision = true;
+      const buttons = [...document.querySelectorAll("#actionButtons button")];
+      buttons.forEach(button => button.disabled = true);
       try {
-        const res = await fetch(`/api/v1/reviews/cards/${activeCard.card_id}/${actionEndpoint}`, {
+        const res = await fetch(`/api/v1/reviews/cards/${encodeURIComponent(cardId)}/${actionEndpoint}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
@@ -592,17 +768,37 @@
         if (!res.ok) {
           throw new Error(data.detail || "Server returned " + res.status);
         }
+        lastDecision = null;
 
-        alert(data.message || "Action completed successfully");
-        document.getElementById("reviewComment").value = "";
-        await selectCard(activeCard.card_id);
+        if (activeCard?.card_id === cardId) await selectCard(cardId);
+        document.getElementById("reviewFeedback").textContent = data.message || "Decision saved.";
         await fetchQueue();
       } catch (err) {
-        alert("Error executing review decision: " + err.message);
+        document.getElementById("reviewFeedback").textContent = "Decision failed: " + err.message;
+      } finally {
+        savingDecision = false;
+        buttons.forEach(button => button.disabled = false);
       }
     }
 
-    // Initial load
+    document.getElementById("statusFilter").addEventListener("change", fetchQueue);
+    document.addEventListener("visibilitychange", () => {
+      clearTimeout(queueTimer);
+      if (!document.hidden) fetchQueue({background: true});
+    });
+    document.getElementById("refreshQueue").addEventListener("click", async () => {
+      const card = activeCard;
+      await fetchQueue();
+      const hasEdits = Object.keys(modifiedFields).length || [...document.querySelectorAll(".field-input")]
+        .some(input => input.style.display !== "none");
+      if (card && card === activeCard && !savingDecision && !hasEdits && !document.getElementById("reviewComment").value) {
+        await selectCard(card.card_id);
+      }
+    });
+    document.getElementById("searchInput").addEventListener("input", filterCardsLocally);
+    document.querySelectorAll("[data-edit-field]").forEach(control => {
+      control.addEventListener("click", () => toggleEdit(control.dataset.editField));
+    });
     fetchQueue();
   </script>
 </body>

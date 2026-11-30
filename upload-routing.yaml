@@ -11,4 +11,28 @@ pathMatchers:
   - paths:
     - /upload
     - /upload/*
+    - /api/v1/documents/upload
+    - /api/v1/documents/status
+    - /api/v1/reviews/*
     service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/ingestion-copilot-backend
+tests:
+- description: Browser can submit a PDF
+  host: gateway.enterprise.com
+  path: /api/v1/documents/upload
+  service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/ingestion-copilot-backend
+- description: Browser can check ingestion progress
+  host: gateway.enterprise.com
+  path: /api/v1/documents/status
+  service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/ingestion-copilot-backend
+- description: Reviewer can open the dashboard
+  host: gateway.enterprise.com
+  path: /api/v1/reviews/ui
+  service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/ingestion-copilot-backend
+- description: Review decisions use the same backend as the dashboard
+  host: gateway.enterprise.com
+  path: /api/v1/reviews/cards/example/approve
+  service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/ingestion-copilot-backend
+- description: Discovery still uses the gateway
+  host: gateway.enterprise.com
+  path: /v1/message:stream
+  service: https://www.googleapis.com/compute/v1/projects/xenon-broker-513704-s9/global/backendServices/gateway-backend-service

@@ -18,20 +18,24 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+from html import escape
 import json
 import logging
 import os
 from pathlib import Path
 import re
 from collections.abc import AsyncIterator
+from typing import Any
 
 from a2a.server.tasks import InMemoryTaskStore
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile, status
-from fastapi.responses import HTMLResponse
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 from google.cloud import pubsub_v1, spanner, storage
+from google.api_core.exceptions import PreconditionFailed
+from starlette.concurrency import run_in_threadpool
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
@@ -40,14 +44,19 @@ from app.app_utils.security import (
     AuthorizationError,
     EnforceAuthenticatedPrincipalMiddleware,
     extract_and_verify_pubsub_principal,
+    is_local_test_auth_enabled,
 )
+from app.enrichment_orchestrator import EnrichmentOrchestrator
 from app.pubsub_worker import (
     process_ingestion_event,
     publish_ingestion_event,
     reconcile_unprocessed_documents,
 )
 from common.config import settings
+from common.database.review_router import router as review_router
 from common.database.spanner import get_database
+from common.rbac.rbac import get_upload_reviewers
+from common.storage.pdf_reader import parse_gcs_uri
 
 load_dotenv()
 logger = logging.getLogger("ingestion_copilot.fast_api")
@@ -106,6 +115,7 @@ app.description = "API for interacting with the Agent ingestion-copilot"
 
 # Security: Enforce cryptographic IAP identity validation and prevent session spoofing
 app.add_middleware(EnforceAuthenticatedPrincipalMiddleware)
+app.include_router(review_router)
 
 # Path to the HTML upload UI template
 _UPLOAD_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "upload_ui.html"
@@ -120,7 +130,7 @@ _UPLOAD_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "upload_
 async def get_upload_page(request: Request) -> HTMLResponse:
     """Renders the browser-based PDF Document Upload web interface.
 
-    Enforces IAP authentication via EnforceAuthenticatedPrincipalMiddleware.
+    Uses the principal set by EnforceAuthenticatedPrincipalMiddleware.
     """
     authenticated_user = getattr(request.state, "authenticated_user_email", "Authorized User")
     if not _UPLOAD_TEMPLATE_PATH.exists():
@@ -130,8 +140,8 @@ async def get_upload_page(request: Request) -> HTMLResponse:
             detail="Upload UI template file not found.",
         )
     html_content = _UPLOAD_TEMPLATE_PATH.read_text(encoding="utf-8")
-    html_content = html_content.replace("{{ authenticated_user }}", authenticated_user)
-    return HTMLResponse(content=html_content)
+    html_content = html_content.replace("{{ authenticated_user }}", escape(authenticated_user))
+    return HTMLResponse(content=html_content, headers={"Cache-Control": "no-store"})
 
 
 # ============================================================================
@@ -149,9 +159,38 @@ def sanitize_filename(filename: str) -> str:
     return clean
 
 
+def _run_local_ingestion_task(
+    document_id: str,
+    file_name: str,
+    gcs_uri: str,
+    size_bytes: int,
+    sha256_hash: str,
+    uploaded_by: str,
+) -> None:
+    """Runs extraction + Phase 3C enrichment in the background during local dev."""
+    try:
+        logger.info("Local dev background ingestion started for '%s'", document_id)
+        result = process_ingestion_event(
+            {
+                "event_type": "DOCUMENT_UPLOADED",
+                "document_id": document_id,
+                "file_name": file_name,
+                "gcs_uri": gcs_uri,
+                "size_bytes": size_bytes,
+                "sha256": sha256_hash,
+                "uploaded_by": uploaded_by,
+            },
+            database=get_database(),
+        )
+        logger.info("Local dev background ingestion finished for '%s': %s", document_id, result.get("status"))
+    except Exception as exc:
+        logger.exception("Local dev background ingestion failed for '%s': %s", document_id, exc)
+
+
 @app.post("/api/v1/documents/upload", status_code=status.HTTP_201_CREATED)
-async def upload_document(
+def upload_document(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
     """Secure document upload endpoint for PDF ingestion.
@@ -195,10 +234,9 @@ async def upload_document(
     hasher = hashlib.sha256()
     total_size = 0
     first_chunk = True
-    content_chunks: list[bytes] = []
 
     try:
-        while chunk := await file.read(64 * 1024):  # 64KB chunk
+        while chunk := file.file.read(64 * 1024):
             total_size += len(chunk)
             if total_size > MAX_UPLOAD_SIZE_BYTES:
                 raise HTTPException(
@@ -214,7 +252,6 @@ async def upload_document(
                 first_chunk = False
 
             hasher.update(chunk)
-            content_chunks.append(chunk)
 
     except HTTPException:
         raise
@@ -231,7 +268,6 @@ async def upload_document(
             detail="Uploaded file is empty (0 bytes).",
         )
 
-    full_content = b"".join(content_chunks)
     sha256_hash = hasher.hexdigest()
     document_id = f"doc_{sha256_hash[:32]}"
     target_bucket = settings.gcs_mumbai_bucket
@@ -240,29 +276,27 @@ async def upload_document(
 
     # 4. Check Spanner for existing Document (Idempotency)
     database = get_database()
+    document_sql = "SELECT DocumentId, Status, FileName, GcsUri FROM Documents WHERE DocumentId = @doc_id"
+    document_params = {"doc_id": document_id}
+    document_types = {"doc_id": spanner.param_types.STRING}
+
+    def duplicate_response(row):
+        stored_id, stored_status, stored_name, stored_uri = row
+        return {
+            "document_id": stored_id, "file_name": stored_name,
+            "status": stored_status or "DISCOVERED", "gcs_uri": stored_uri,
+            "size_bytes": total_size, "message": "Document already uploaded and registered.",
+            "is_duplicate": True,
+        }
+
     try:
         with database.snapshot() as snapshot:
-            existing = list(
-                snapshot.execute_sql(
-                    "SELECT DocumentId, Status, FileName FROM Documents WHERE DocumentId = @doc_id",
-                    params={"doc_id": document_id},
-                    param_types={"doc_id": spanner.param_types.STRING},
-                )
-            )
+            existing = list(snapshot.execute_sql(document_sql, params=document_params, param_types=document_types))
             if existing:
-                existing_doc_id, existing_status, existing_name = existing[0]
-                logger.info("Document '%s' already exists in Spanner with status '%s'", existing_doc_id, existing_status)
-                return {
-                    "document_id": existing_doc_id,
-                    "file_name": existing_name,
-                    "status": existing_status or "DISCOVERED",
-                    "gcs_uri": gcs_uri,
-                    "size_bytes": total_size,
-                    "message": "Document already uploaded and registered.",
-                    "is_duplicate": True,
-                }
+                return duplicate_response(existing[0])
     except Exception as exc:
         logger.warning("Spanner snapshot query check error: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not verify upload registration. Retry shortly.") from exc
 
     # 5. Stream content to GCS
     try:
@@ -275,8 +309,16 @@ async def upload_document(
             "sha256": sha256_hash,
             "size_bytes": str(total_size),
         }
-        blob.upload_from_string(full_content, content_type="application/pdf")
+        try:
+            blob.upload_from_file(file.file, rewind=True, size=total_size, content_type="application/pdf", if_generation_match=0)
+        except PreconditionFailed:
+            existing_blob = bucket.get_blob(target_blob_name)
+            metadata = (existing_blob.metadata or {}) if existing_blob else {}
+            if metadata.get("sha256") != sha256_hash or metadata.get("uploaded_by") != authenticated_user:
+                raise HTTPException(status_code=409, detail="An upload for this file is already being registered.") from None
         logger.info("Streamed %d bytes to '%s'", total_size, gcs_uri)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Failed to stream uploaded file to GCS '%s': %s", gcs_uri, exc)
         raise HTTPException(
@@ -287,13 +329,25 @@ async def upload_document(
     # 6. Insert Document record into Spanner
     try:
         def _insert_doc_txn(transaction):
+            existing = list(transaction.execute_sql(document_sql, params=document_params, param_types=document_types))
+            if existing:
+                return existing[0]
             transaction.insert_or_update(
                 table="Documents",
                 columns=["DocumentId", "FileName", "MimeType", "SourceUrl", "GcsUri", "Status"],
                 values=[[document_id, clean_filename, "application/pdf", None, gcs_uri, "DISCOVERED"]],
             )
+            reviewers = get_upload_reviewers()
+            if reviewers:
+                transaction.insert_or_update(
+                    table="DocumentAccess",
+                    columns=["DocumentId", "PrincipalId", "AccessLevel"],
+                    values=[[document_id, f"google:{email}", "ADMIN"] for email in sorted(reviewers)],
+                )
 
-        database.run_in_transaction(_insert_doc_txn)
+        existing = database.run_in_transaction(_insert_doc_txn)
+        if existing is not None:
+            return duplicate_response(existing)
         logger.info("Document record '%s' registered in Spanner.", document_id)
     except Exception as exc:
         logger.error("Failed to persist Document record in Spanner: %s", exc)
@@ -324,15 +378,26 @@ async def upload_document(
         )
         try:
             def _mark_publish_failed(transaction):
-                transaction.update(
-                    table="Documents",
-                    columns=["DocumentId", "Status"],
-                    values=[[document_id, "PUBLISH_FAILED"]],
+                transaction.execute_update(
+                    "UPDATE Documents SET Status = 'PUBLISH_FAILED' WHERE DocumentId = @doc_id AND Status = 'DISCOVERED'",
+                    params=document_params,
+                    param_types=document_types,
                 )
             database.run_in_transaction(_mark_publish_failed)
             doc_status = "PUBLISH_FAILED"
         except Exception as update_err:
             logger.error("Failed to update status to PUBLISH_FAILED for '%s': %s", document_id, update_err)
+
+    if is_local_test_auth_enabled():
+        background_tasks.add_task(
+            _run_local_ingestion_task,
+            document_id,
+            clean_filename,
+            gcs_uri,
+            total_size,
+            sha256_hash,
+            authenticated_user,
+        )
 
     return {
         "document_id": document_id,
@@ -349,6 +414,64 @@ async def upload_document(
         ),
         "is_duplicate": False,
     }
+
+
+@app.get("/api/v1/documents/status")
+def get_upload_status(
+    request: Request,
+    document_id: str = Query(pattern=r"^doc_[0-9a-f]{32}$"),
+) -> JSONResponse:
+    """Report progress to the uploader and principals with explicit document access."""
+    principal = request.state.authenticated_user_email
+    database = get_database()
+    with database.snapshot() as snapshot:
+        rows = snapshot.execute_sql(
+            """
+            SELECT d.Status, d.GcsUri, EXISTS (
+                SELECT 1 FROM DocumentAccess da
+                WHERE da.DocumentId = d.DocumentId AND da.PrincipalId = @principal_id
+                  AND da.AccessLevel IN ('READ', 'WRITE', 'ADMIN')
+            )
+            FROM Documents d WHERE d.DocumentId = @doc_id
+            """,
+            params={"doc_id": document_id, "principal_id": f"google:{principal}"},
+            param_types={
+                "doc_id": spanner.param_types.STRING,
+                "principal_id": spanner.param_types.STRING,
+            },
+        )
+        document = next(iter(rows), None)
+    not_found = HTTPException(status_code=404, detail="Document not found")
+    if document is None:
+        raise not_found
+    document_status, gcs_uri, granted_access = document
+    if not granted_access:
+        try:
+            bucket, object_name = parse_gcs_uri(gcs_uri)
+        except ValueError:
+            raise not_found from None
+        if bucket != settings.gcs_mumbai_bucket or not object_name.startswith("raw/"):
+            raise not_found
+        try:
+            blob = storage.Client(project=settings.project_id).bucket(bucket).get_blob(object_name, timeout=5)
+        except Exception:
+            logger.exception("Unable to verify ownership for upload status")
+            raise not_found from None
+        if blob is None or (blob.metadata or {}).get("uploaded_by") != principal:
+            raise not_found
+
+    result: dict[str, str | int] = {"document_id": document_id, "status": document_status or "DISCOVERED"}
+    if document_status == "ENRICHED":
+        complete, checkpoint = EnrichmentOrchestrator(spanner_database=database).check_completion_checkpoint(document_id)
+        if not complete:
+            result["status"] = "FINALIZING"
+        else:
+            result["solution_cards_count"] = checkpoint.get("solution_cards_count", 0)
+
+    return JSONResponse(
+        result,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/v1/reconciliation/trigger", status_code=status.HTTP_200_OK)
@@ -370,7 +493,9 @@ async def trigger_reconciliation(
         )
 
     database = get_database()
-    return reconcile_unprocessed_documents(database=database, batch_size=batch_size)
+    return reconcile_unprocessed_documents(
+        database=database, batch_size=batch_size, reviewer_email=authenticated_user,
+    )
 
 
 @app.post("/api/v1/pubsub/push", status_code=status.HTTP_200_OK)
@@ -424,8 +549,18 @@ async def pubsub_push_handler(request: Request) -> dict[str, Any]:
         ) from exc
 
     database = get_database()
-    result = process_ingestion_event(data_json, database=database)
+    result = await run_in_threadpool(process_ingestion_event, data_json, database=database)
     if result.get("status") == "FAILED":
+        if document_id := result.get("document_id"):
+            database.run_in_transaction(
+                lambda transaction: transaction.execute_update(
+                    "UPDATE Documents SET Status = 'FAILED' "
+                    "WHERE DocumentId = @doc_id AND Status IN "
+                    "('DISCOVERED', 'PUBLISH_FAILED', 'EXTRACTION_COMPLETED', 'PROCESSED', 'ENRICHING')",
+                    params={"doc_id": document_id},
+                    param_types={"doc_id": spanner.param_types.STRING},
+                )
+            )
         err_msg = result.get("error_message") or result.get("error") or "Worker processing failed"
         logger.error(
             "Pub/Sub processing failed for document '%s' at stage %s: %s",

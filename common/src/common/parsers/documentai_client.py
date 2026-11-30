@@ -25,7 +25,8 @@ logger = logging.getLogger("common.parsers.documentai")
 
 # Google Cloud Document AI limits for synchronous online processing
 MAX_INLINE_PAYLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
-DEFAULT_SYNC_PAGE_LIMIT = 15  # Layout Parser online synchronous limit
+STANDARD_SYNC_PAGE_LIMIT = 15
+DEFAULT_SYNC_PAGE_LIMIT = 30  # Layout Parser online limit in imageless mode
 
 
 class DocumentAiError(Exception):
@@ -184,6 +185,11 @@ class DocumentAiLayoutClient:
         request = documentai.ProcessRequest(
             name=self.processor_name,
             raw_document=raw_doc,
+            imageless_mode=(
+                self.sync_page_limit > STANDARD_SYNC_PAGE_LIMIT
+                and estimated_pages is not None
+                and estimated_pages > STANDARD_SYNC_PAGE_LIMIT
+            ),
         )
 
         # 4. Execute with bounded retries for transient failures
@@ -222,6 +228,9 @@ class DocumentAiLayoutClient:
                 if "page" in err_msg.lower() and (
                     "limit" in err_msg.lower() or "exceed" in err_msg.lower()
                 ):
+                    if self.sync_page_limit > STANDARD_SYNC_PAGE_LIMIT and not request.imageless_mode:
+                        request.imageless_mode = True
+                        continue
                     raise PageLimitExceededError(
                         f"Document AI rejected request due to page limits: {err_msg}. Batch processing is required."
                     ) from e

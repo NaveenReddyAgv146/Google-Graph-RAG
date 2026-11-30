@@ -126,7 +126,6 @@ class QueryPlan(BaseModel):
     subtasks: list[RetrievalSubtask] = Field(
         default_factory=list, description="Ordered retrieval subtasks (max 4 per execution budget)"
     )
-    execution_budget_seconds: float = Field(default=15.0, description="Execution timeout cap in seconds")
     max_tool_calls: int = Field(default=4, ge=0, le=4, description="Maximum number of tool calls allowed per turn")
 
     @model_validator(mode="after")

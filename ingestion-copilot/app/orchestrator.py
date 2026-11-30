@@ -22,9 +22,7 @@ from common.database.ingestion_writer import (
     persist_normalized_document,
 )
 from common.parsers.documentai_client import (
-    DocumentAiApiError,
     DocumentAiLayoutClient,
-    InvalidDocumentError,
     OversizedPayloadError,
     PageLimitExceededError,
 )
@@ -99,7 +97,7 @@ class PdfIngestionOrchestrator:
     Enforces Phase 3A Invariants:
     1. Offline mockability: All cloud dependencies (GCS, Document AI, Spanner) can be injected.
     2. Fault isolation: Failure of one document does not stop batch processing.
-    3. Document AI limits: Large documents (> 15 pages) return BATCH_REQUIRED without crash.
+    3. Document AI limits: PDFs above the synchronous limit return BATCH_REQUIRED.
     4. Immutable versioning: Changed GCS PDFs supersede prior PROCESSED versions via Spanner writer.
     5. Embeddings: embedding_768 remains strictly None (deferred to Phase 3D).
     6. Idempotency: Duplicate runs produce zero Spanner mutations.
@@ -156,10 +154,10 @@ class PdfIngestionOrchestrator:
         # 1. Document AI Parsing
         try:
             parsed_doc = self.docai_client.process(downloaded_pdf)
-        except PageLimitExceededError as exc:
+        except (PageLimitExceededError, OversizedPayloadError) as exc:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             logger.warning(
-                f"Document '{gcs_uri}' exceeds synchronous page limit; "
+                f"Document '{gcs_uri}' exceeds a synchronous processing limit; "
                 f"batch processing required: {exc}"
             )
             return DocumentIngestionResult(
@@ -172,7 +170,7 @@ class PdfIngestionOrchestrator:
                 error_type=type(exc).__name__,
                 duration_ms=elapsed_ms,
             )
-        except (InvalidDocumentError, OversizedPayloadError, DocumentAiApiError, Exception) as exc:
+        except Exception as exc:
             elapsed_ms = (time.perf_counter() - start_time) * 1000.0
             logger.error(f"Failed to parse document '{gcs_uri}' at stage {current_stage}: {exc}")
             return DocumentIngestionResult(

@@ -379,7 +379,7 @@ class MetadataExtractor:
     ) -> None:
         cfg = settings or global_settings
         self.project_id = project_id or cfg.project_id
-        self.location = location or cfg.region
+        self.location = location or cfg.reasoning_location
         self.model_name = model_name or cfg.reasoning_model
         self.taxonomy_mapper = taxonomy_mapper or TaxonomyMapper()
         self.max_retries = max_retries
@@ -475,6 +475,11 @@ class MetadataExtractor:
             prompt_parts.append(f"--- END CHUNK [{cid}] ---\n")
 
         prompt_parts.append("Extract all entities, technologies, solutions, and relationships with exact ChunkId and quotes.")
+        prompt_parts.append(
+            "Prioritize a solution card for the strongest documented implementation, if present. "
+            "Use a short, contiguous, verbatim quote from its own chunk. "
+            "Include only claims supported by the provided chunks, and leave unknown fields empty."
+        )
         return "\n".join(prompt_parts)
 
     def _call_model_with_retries(self, user_prompt: str) -> RawMetadataExtractionResponse:
@@ -939,6 +944,18 @@ class MetadataExtractor:
             # Semantics check 3: normalize CALLS to CONNECTS_TO if evidence only describes connectivity/paths
             if rel_type == "CALLS" and ("connect" in ev_lower or "path" in ev_lower) and not any(k in ev_lower for k in ("call", "invok", "rpc", "request", "api call")):
                 rel_type = "CONNECTS_TO"
+
+            if src_id not in validated_entities or tgt_id not in validated_entities:
+                rejected_candidates.append(
+                    RejectedCandidate(
+                        candidate_type="relationship",
+                        candidate_name=f"{src_name} -> {tgt_name}",
+                        chunk_id=cand.chunk_id,
+                        evidence_quote=cand.evidence_quote,
+                        rejection_reason="Both endpoints must match validated entities in this document.",
+                    )
+                )
+                continue
 
             # Register relationship
             validated_rels[(src_id, tgt_id)] = ValidatedEntityRelationship(

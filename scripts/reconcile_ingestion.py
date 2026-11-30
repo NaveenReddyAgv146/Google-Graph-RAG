@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cloud Scheduler and Administrative Reconciliation Runner for Ingestion Copilot.
 
-Recovers abandoned DISCOVERED and PUBLISH_FAILED documents idempotently.
+Requeues incomplete portal PDFs for extraction or enrichment.
 Can be executed as:
 1. Cloud Run Job triggered by Cloud Scheduler.
 2. Local administrative maintenance CLI.
@@ -26,7 +26,7 @@ logger = logging.getLogger("reconcile_ingestion")
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Reconcile abandoned DISCOVERED and PUBLISH_FAILED documents in Spanner."
+        description="Requeue incomplete portal PDFs for extraction or enrichment."
     )
     parser.add_argument(
         "--batch-size",
@@ -52,7 +52,7 @@ def main() -> int:
 
     if result.get("status") == "SUCCESS":
         logger.info(
-            "Reconciliation finished successfully. Inspected: %d, Repaired Completed: %d, Republished: %d, Failed: %d",
+            "Reconciliation finished. Inspected: %d, Requeued with existing chunks: %d, Republished: %d, Failed: %d",
             result.get("candidates_inspected", 0),
             result.get("recovered_already_extracted", 0),
             result.get("republished_for_ingestion", 0),

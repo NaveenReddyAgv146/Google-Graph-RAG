@@ -206,6 +206,17 @@ def test_page_limit_preflight_heuristic():
         client.process(pages_20_pdf)
 
 
+def test_layout_parser_uses_imageless_mode_for_longer_pdf():
+    mock_raw_client = MagicMock()
+    mock_raw_client.process_document.return_value = MagicMock(document=make_mock_docai_doc(pages_count=25))
+    client = DocumentAiLayoutClient(client=mock_raw_client)
+
+    document = client.process(b"%PDF-1.4\n" + b"/Type /Page\n" * 25)
+
+    assert document.page_count == 25
+    assert mock_raw_client.process_document.call_args.kwargs["request"].imageless_mode
+
+
 # ============================================================================
 # 5. Retry & Error Handling Tests
 # ============================================================================

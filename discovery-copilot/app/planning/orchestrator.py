@@ -3,16 +3,14 @@
 Enforces:
 1. Allow only the 3 existing Phase 4.1 discovery tools.
 2. Hard limits: Maximum 4 tool calls per turn, maximum dependency depth of 2.
-3. Execution timeout cap of 15 seconds.
-4. Cycle detection, invalid dependency detection, and duplicate task ID prevention.
-5. Dynamic resolution of dependent card IDs exclusively from actual previous tool results (never invented).
-6. Fail-closed error handling and grounded empty results when retrieval yields zero matches.
-7. Preserves immutable principal identity and ToolContext propagation.
+3. Cycle detection, invalid dependency detection, and duplicate task ID prevention.
+4. Dynamic resolution of dependent card IDs exclusively from actual previous tool results (never invented).
+5. Fail-closed error handling and grounded empty results when retrieval yields zero matches.
+6. Preserves immutable principal identity and ToolContext propagation.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import logging
 import re
@@ -43,15 +41,10 @@ MAX_TOOL_CALLS_LIMIT = 4
 CARD_ID_PATTERN = re.compile(r"^card_[a-zA-Z0-9_-]{8,64}$")
 DYNAMIC_REF_PATTERN = re.compile(r"^\$([a-zA-Z0-9_]+)\.card_id$")
 MAX_DEPENDENCY_DEPTH = 2
-EXECUTION_TIMEOUT_SECONDS = 15.0
 
 
 class PlanValidationError(Exception):
     """Raised when a QueryPlan violates execution limits, schema constraints, or safety invariants."""
-
-
-class PlanExecutionTimeoutError(Exception):
-    """Raised when query execution exceeds the 15-second budget."""
 
 
 class PlanExecutionResult(BaseModel):
@@ -69,9 +62,6 @@ class PlanExecutionResult(BaseModel):
 
 class PlanOrchestrator:
     """Validates and executes structured QueryPlans against Phase 4.1 discovery tools."""
-
-    def __init__(self, timeout_seconds: float = EXECUTION_TIMEOUT_SECONDS) -> None:
-        self.timeout_seconds = timeout_seconds
 
     def validate_plan(self, plan: QueryPlan) -> list[RetrievalSubtask]:
         """Validates query plan against strict limits, topological dependencies, and tool contracts.
@@ -196,7 +186,7 @@ class PlanOrchestrator:
         plan: QueryPlan,
         tool_context: ToolContext | None = None,
     ) -> PlanExecutionResult:
-        """Executes a validated QueryPlan using Phase 4.1 retrieval tools within a 15-second budget."""
+        """Executes a validated QueryPlan using Phase 4.1 retrieval tools."""
         start_time = time.monotonic()
 
         # 1. Handle Clarification
@@ -213,21 +203,13 @@ class PlanOrchestrator:
             )
 
         # 2. Validate Plan & Obtain Topological Execution Order
-        effective_timeout = min(self.timeout_seconds, plan.execution_budget_seconds)
         ordered_subtasks = self.validate_plan(plan)
         completed_results: dict[str, Any] = {}
         all_solutions: list[dict[str, Any]] = []
         seen_card_ids: set[str] = set()
 
-        # 3. Sequential Execution with Budget Cap and Real-Time Deadline
+        # 3. Execute validated subtasks in dependency order
         for task in ordered_subtasks:
-            elapsed = time.monotonic() - start_time
-            remaining = effective_timeout - elapsed
-            if remaining <= 0:
-                raise PlanExecutionTimeoutError(
-                    f"QueryPlan execution timed out after {elapsed:.2f}s (budget: {effective_timeout}s)."
-                )
-
             # Resolve dependent card IDs strictly from actual previous outputs
             resolved_args = dict(task.tool_args)
             if task.tool_name == TargetToolName.GET_SOLUTION_EVIDENCE_DETAIL:
@@ -266,36 +248,27 @@ class PlanOrchestrator:
 
                     resolved_args["card_id"] = resolved_cid
 
-            # Dispatch tool call using existing Phase 4.1 tools under deadline
-            def _dispatch_tool():
-                if task.tool_name == TargetToolName.SEARCH_APPROVED_SOLUTIONS:
-                    return search_approved_solutions(
-                        query=resolved_args["query"],
-                        technologies=resolved_args.get("technologies"),
-                        tool_context=tool_context,
-                    )
-                elif task.tool_name == TargetToolName.TRAVERSE_TECHNOLOGY_GRAPH:
-                    return traverse_technology_graph(
-                        technology_name=resolved_args["technology_name"],
-                        tool_context=tool_context,
-                    )
-                elif task.tool_name == TargetToolName.GET_SOLUTION_EVIDENCE_DETAIL:
-                    return get_solution_evidence_detail(
-                        card_id=resolved_args["card_id"],
-                        tool_context=tool_context,
-                    )
+            task_started = time.monotonic()
+            if task.tool_name == TargetToolName.SEARCH_APPROVED_SOLUTIONS:
+                raw_res_str = search_approved_solutions(
+                    query=resolved_args["query"],
+                    technologies=resolved_args.get("technologies"),
+                    tool_context=tool_context,
+                )
+            elif task.tool_name == TargetToolName.TRAVERSE_TECHNOLOGY_GRAPH:
+                raw_res_str = traverse_technology_graph(
+                    technology_name=resolved_args["technology_name"],
+                    tool_context=tool_context,
+                )
+            elif task.tool_name == TargetToolName.GET_SOLUTION_EVIDENCE_DETAIL:
+                raw_res_str = get_solution_evidence_detail(
+                    card_id=resolved_args["card_id"],
+                    tool_context=tool_context,
+                )
+            else:
                 raise ValueError(f"Unknown tool: {task.tool_name}")
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(_dispatch_tool)
-                try:
-                    raw_res_str = future.result(timeout=max(0.001, remaining))
-                except concurrent.futures.TimeoutError as exc:
-                    elapsed_total = time.monotonic() - start_time
-                    raise PlanExecutionTimeoutError(
-                        f"Subtask '{task.task_id}' timed out after {elapsed_total:.2f}s "
-                        f"(effective budget: {effective_timeout}s)."
-                    ) from exc
+            logger.info("Discovery tool %s: %.0f ms",
+                        task.tool_name.value, (time.monotonic() - task_started) * 1000)
 
             # Parse tool output
             try:
@@ -364,7 +337,6 @@ class PlanOrchestrator:
         from app.synthesis.evidence_selector import EvidenceSelector
         from app.synthesis.models import ValidatedSynthesisResponse
         from app.synthesis.synthesizer import GroundedAnswerSynthesizer
-
         ev_selector = evidence_selector or EvidenceSelector()
         ans_synthesizer = synthesizer or GroundedAnswerSynthesizer()
         cit_validator = validator or CitationValidator()
@@ -413,11 +385,19 @@ class PlanOrchestrator:
             subtask_results=plan_result.subtask_results,
         )
 
+        if not evidence_pack.chunks_by_id:
+            return ValidatedSynthesisResponse(
+                is_valid=True,
+                summary="I couldn't find approved evidence that answers this request.",
+            )
+
         # Step 5: Grounded Answer Synthesis
         synthesis_result = ans_synthesizer.synthesize(
             query=plan.original_query,
             evidence_pack=evidence_pack,
         )
+        if synthesis_result.latency_ms is not None:
+            logger.info("Discovery synthesis: %.0f ms", synthesis_result.latency_ms)
 
         # Step 6: Deterministic Citation Validation
         validated_response = cit_validator.validate_synthesis(

@@ -11,9 +11,11 @@ Generates validated, deterministic QueryPlans containing:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from typing import Any
+from pydantic import BaseModel, Field
 
 from common.config import settings
 from app.planning.entity_extractor import EntityExtractor
@@ -30,6 +32,11 @@ from app.planning.models import (
 )
 
 logger = logging.getLogger("discovery_copilot.planning.planner")
+
+
+class SearchFocus(BaseModel):
+    query: str = Field(min_length=1, max_length=180)
+    additional_query: str | None = Field(default=None, max_length=180)
 
 
 # Ambiguous keywords triggering proactive clarification when unaccompanied by domain context
@@ -55,10 +62,12 @@ class QueryPlanner:
         self,
         extractor: EntityExtractor | None = None,
         model_name: str | None = None,
+        rewrite_search_queries: bool = False,
     ) -> None:
         self.extractor = extractor or EntityExtractor()
         # Use centralized Settings.reasoning_model
         self.model_name = model_name or settings.reasoning_model
+        self.rewrite_search_queries = rewrite_search_queries
 
     def create_plan(
         self,
@@ -131,7 +140,6 @@ class QueryPlanner:
                 ),
                 extracted_entities=extracted_entities,
                 subtasks=[],
-                execution_budget_seconds=15.0,
                 max_tool_calls=0,
             )
 
@@ -148,6 +156,19 @@ class QueryPlanner:
 
         # Cap subtasks at 4
         subtasks = subtasks[:4]
+        if self.rewrite_search_queries and len(clean_query.split()) > 12:
+            for task in subtasks:
+                if task.tool_name == TargetToolName.SEARCH_APPROVED_SOLUTIONS and task.tool_args.get("query") == clean_query:
+                    focus = self._focus_search_query(clean_query)
+                    task.tool_args["query"] = focus.query
+                    if focus.additional_query and len(subtasks) < 4:
+                        subtasks.append(RetrievalSubtask(
+                            task_id="search_related",
+                            description="Search the second subject or the underlying reference case",
+                            tool_name=TargetToolName.SEARCH_APPROVED_SOLUTIONS,
+                            tool_args={"query": focus.additional_query},
+                        ))
+                    break
 
         return QueryPlan(
             plan_id=plan_id,
@@ -157,9 +178,48 @@ class QueryPlanner:
             clarification_prompt=None,
             extracted_entities=extracted_entities,
             subtasks=subtasks,
-            execution_budget_seconds=15.0,
             max_tool_calls=len(subtasks),
         )
+
+    def _focus_search_query(self, query: str) -> SearchFocus:
+        """Extract the resource search subject while preserving the original request for synthesis."""
+        from google import genai
+        from google.genai import types
+
+        try:
+            with genai.Client(
+                vertexai=True, project=settings.project_id, location=settings.reasoning_location,
+            ) as client:
+                response = client.models.generate_content(
+                    model=self.model_name,
+                    contents=json.dumps({"user_request": query}),
+                    config=types.GenerateContentConfig(
+                        system_instruction=(
+                            "Rewrite the input as a concise enterprise resource search query. "
+                            "Capture the business problem, desired capability, and any mandatory technology, "
+                            "relationship, or measurable requirement. Remove meeting logistics and requests "
+                            "for presentation format, talk tracks, or questions to ask. Preserve explicit names "
+                            "and constraints. Use additional_query for a second independently requested example, "
+                            "an explicitly requested separate comparison, or the named case without the target "
+                            "metric when asked whether that case supports a target. Never turn a prospect's target "
+                            "into an asserted result. Do not invent facts or answer the request."
+                        ),
+                        response_mime_type="application/json",
+                        response_schema=SearchFocus,
+                        temperature=0,
+                    ),
+                )
+                focus = SearchFocus.model_validate_json(response.text or "")
+                focused = focus.query.strip()
+                additional = (focus.additional_query or "").strip()
+                if focused:
+                    return SearchFocus(
+                        query=focused,
+                        additional_query=additional if additional and additional.casefold() != focused.casefold() else None,
+                    )
+        except Exception as exc:
+            logger.warning("Search focus extraction failed: %s", type(exc).__name__)
+        return SearchFocus.model_construct(query=query)
 
     def _classify_intent(
         self,

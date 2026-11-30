@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import datetime
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,9 @@ from app.planning.conversation_memory import ConversationMemory
 from app.planning.context_resolver import ContextResolver
 from app.planning.orchestrator import PlanOrchestrator
 from app.planning.planner import QueryPlanner
+from app.synthesis.a2ui import discovery_parts
+from app.synthesis.models import ValidatedSynthesisResponse
+from app.synthesis.source_labels import public_citation_text, source_filename
 from app.tools.discovery_tools import (
     get_solution_evidence_detail,
     search_approved_solutions,
@@ -36,6 +40,72 @@ from google.adk.tools import ToolContext
 
 # Centralized reasoning model from Settings (removes hardcoded string)
 MODEL = settings.reasoning_model
+
+
+def _format_response_with_citations(validated_response: ValidatedSynthesisResponse) -> str:
+    """Appends a formatted References section to the synthesized answer.
+
+    Builds deduplicated citation list from validated_claims → evidence_refs,
+    showing document name, page/slide anchor, and verbatim quote for each source.
+    """
+    resp = validated_response
+    lines = [resp.summary]
+    if resp.suggested_questions:
+        lines.extend(["", "**Suggested questions for your call**", ""])
+        lines.extend(f"{index}. {question}" for index, question in enumerate(resp.suggested_questions, 1))
+
+    # Collect unique references across all validated claims
+    seen_refs: dict[str, dict] = {}  # chunk_id → ref dict for dedup
+    for claim in resp.validated_claims:
+        for ref in claim.evidence_refs:
+            if ref.chunk_id not in seen_refs:
+                seen_refs[ref.chunk_id] = {
+                    "document_name": source_filename(ref.document_name),
+                    "customer_name": ref.customer_name or "",
+                    "page_number": ref.page_number,
+                    "slide_number": ref.slide_number,
+                    "exact_source_quote": ref.exact_source_quote,
+                }
+
+    if seen_refs:
+        lines.append("\n\n---\n**📚 References**\n")
+        for idx, ref in enumerate(seen_refs.values(), 1):
+            # Build anchor label: "Page 3" or "Slide 7" or empty
+            if ref["page_number"]:
+                anchor = f"Page {ref['page_number']}"
+            elif ref["slide_number"]:
+                anchor = f"Slide {ref['slide_number']}"
+            else:
+                anchor = ""
+
+            customer = f" · {ref['customer_name']}" if ref["customer_name"] else ""
+            anchor_part = f" · {anchor}" if anchor else ""
+            doc_line = f"**[{idx}]** {ref['document_name']}{customer}{anchor_part}"
+            lines.append(doc_line)
+            if ref["exact_source_quote"]:
+                quote = ref["exact_source_quote"][:200].strip()
+                if len(ref["exact_source_quote"]) > 200:
+                    quote += "…"
+                lines.append(f'> *"{quote}"*')
+            lines.append("")
+
+        # Add validation quality indicator
+        precision_pct = round(resp.precision * 100)
+        lines.append(f"*Verification: {precision_pct}% of claims passed citation validation · "
+                      f"{len(resp.validated_claims)} verified claim(s)*")
+
+    notes = [note for note in resp.insufficient_evidence_notes if note != resp.summary]
+    if notes:
+        lines.append("\n\n---\n**ℹ️ Evidence Notes**\n")
+        for note in notes:
+            lines.append(f"- {note}")
+
+    labels = {
+        identifier: source_filename(ref.document_name)
+        for claim in resp.validated_claims for ref in claim.evidence_refs
+        for identifier in (ref.card_id, ref.chunk_id, ref.document_id) if identifier
+    }
+    return public_citation_text("\n".join(lines), labels)
 
 
 async def discovery_copilot_before_agent_callback(
@@ -95,8 +165,9 @@ async def discovery_copilot_before_agent_callback(
         )
 
     # 3. Phase 4.2 Planning with Resolved Context
-    planner = QueryPlanner()
-    plan = planner.create_plan(
+    planner = QueryPlanner(rewrite_search_queries=True)
+    plan = await asyncio.to_thread(
+        planner.create_plan,
         query=resolved.resolved_query,
         session_context=prior_history,
         resolved_customer=resolved.resolved_customer,
@@ -107,8 +178,8 @@ async def discovery_copilot_before_agent_callback(
     # 4. Phase 4.3 Orchestration, Adaptive MMR, Synthesis, and Citation Validation
     # callback_context carries verified session and authenticated user_id
     orchestrator = PlanOrchestrator()
-    validated_response = orchestrator.execute_plan_with_synthesis(
-        plan, tool_context=callback_context
+    validated_response = await asyncio.to_thread(
+        orchestrator.execute_plan_with_synthesis, plan, tool_context=callback_context
     )
 
     # 5. Phase 4.4 Update Conversation Memory exclusively from Validated Response
@@ -129,10 +200,11 @@ async def discovery_copilot_before_agent_callback(
         except Exception:
             pass
 
-    # 6. Return verified response, ending invocation and skipping free-form model call
+    # 6. Format response with grounded citations and return verified response
+    response_text = _format_response_with_citations(validated_response)
     return types.Content(
         role="model",
-        parts=[types.Part.from_text(text=validated_response.summary)],
+        parts=[types.Part.from_text(text=response_text), *discovery_parts(validated_response)],
     )
 
 
@@ -162,6 +234,7 @@ Reasoning and Planning Protocol:
 2. Grounded Evidence:
    - ONLY utilize knowledge returned by the approved discovery tools. NEVER hallucinate customer projects, latency numbers, availability claims, or architecture components.
    - Every claim or metric MUST be backed by a GroundedCitation from the tool outputs. Include exact document references, slide/page anchors, and evidence quotes where applicable.
+   - Present citations using human-readable source filenames and page or slide numbers. Keep internal IDs in tool arguments.
 3. Strict Knowledge Protection:
    - Unapproved knowledge (PENDING, DRAFT, CHANGES_REQUESTED, REJECTED) is strictly protected and will never be returned by tools. Never assume unverified facts.
 4. Tool Dispatch Guidelines:

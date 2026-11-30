@@ -1,12 +1,16 @@
 """FastAPI Application for Authenticated Gateway Proxy."""
 
 import collections
+from contextlib import AsyncExitStack
 import hashlib
+import json
 import logging
 import time
 from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+import httpx
+from starlette.background import BackgroundTask
 
 from gateway.app.assertion_minter import AssertionMinter
 from gateway.app.backend_client import BackendClient
@@ -70,7 +74,23 @@ def extract_bearer_token(request: Request) -> str:
     return auth_header[7:].strip()
 
 
-# Public / Health endpoints
+async def read_request_body(request: Request) -> dict[str, Any]:
+    """Reject malformed or non-object payloads before processing authentication."""
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Expected a JSON object.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+    return body
+
+
+# Public endpoints
+@app.get("/", include_in_schema=False)
+async def gateway_home() -> RedirectResponse:
+    return RedirectResponse(url="/docs")
+
+
 @app.get("/health")
 @app.get("/healthz")
 async def health():
@@ -87,26 +107,43 @@ async def jwks():
 @app.post("/v1/message:stream")
 @app.post("/a2a/app/message:stream")
 async def stream_a2a_message(request: Request) -> StreamingResponse:
+    return await forward_agent_request(request)
+
+
+@app.post("/pilot/a2a/discovery")
+async def discovery_pilot_rpc(request: Request) -> StreamingResponse:
+    if not settings.enable_gemini_pilot_reviewer:
+        raise HTTPException(status_code=404)
+    return await forward_agent_request(request, pilot_rpc=True)
+
+
+async def forward_agent_request(
+    request: Request, *, pilot_rpc: bool = False,
+) -> StreamingResponse:
     client_ip = get_client_ip(request)
     check_rate_limit(client_ip)
 
     bearer_token = extract_bearer_token(request)
-    body = await request.json()
+    body = await read_request_body(request)
 
-    # Inbound Replay Protection (Fail-Closed)
-    token_fingerprint = hashlib.sha256(bearer_token.encode("utf-8")).hexdigest()
+    replay_input = bearer_token
+    if pilot_rpc:
+        method = body.get("method")
+        if body.get("jsonrpc") != "2.0" or method not in ("message/send", "message/stream"):
+            raise HTTPException(status_code=400, detail="Unsupported A2A request.")
+        params = body.get("params")
+        message = params.get("message") if isinstance(params, dict) else None
+        message_id = message.get("messageId") if isinstance(message, dict) else None
+        if not isinstance(message_id, str) or not message_id or len(message_id) > 256:
+            raise HTTPException(status_code=400, detail="A2A messageId is required.")
+        replay_input = f"{bearer_token}\n{message_id}"
+    token_fingerprint = hashlib.sha256(replay_input.encode("utf-8")).hexdigest()
     try:
         await redis_store.consume_jti(f"jti:gw:{token_fingerprint}")
-    except RedisReplayError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token replay detected: Access token presentation was already consumed.",
-        )
+    except RedisReplayError as exc:
+        raise HTTPException(status_code=401, detail="Token replay detected.") from exc
     except RedisUnavailableError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # 1. Introspect Google Access Token and fetch UserInfo
     introspector = getattr(request.app.state, "introspector", None) or TokenIntrospector()
@@ -127,17 +164,32 @@ async def stream_a2a_message(request: Request) -> StreamingResponse:
 
     # 4. Forward to private backend
     backend_client = getattr(request.app.state, "backend_client", None) or BackendClient()
-    target_url = f"{settings.target_backend_url.rstrip('/')}{settings.target_stream_path}"
+    target_path = "/a2a/app/" if pilot_rpc else settings.target_stream_path
+    target_url = f"{settings.target_backend_url.rstrip('/')}{target_path}"
+
+    stack = AsyncExitStack()
+    try:
+        upstream = await stack.enter_async_context(
+            backend_client.forward_streaming_request(
+                endpoint_url=target_url, body=body, gateway_assertion=gateway_assertion,
+            )
+        )
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail="Discovery backend unavailable.") from exc
 
     async def stream_generator():
-        async for chunk in backend_client.forward_streaming_request(
-            endpoint_url=target_url,
-            body=body,
-            gateway_assertion=gateway_assertion,
-        ):
-            yield chunk
+        try:
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        finally:
+            await stack.aclose()
 
-    return StreamingResponse(stream_generator(), media_type="application/json")
+    return StreamingResponse(
+        stream_generator(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/json"),
+        background=BackgroundTask(stack.aclose),
+    )
 
 
 # Reasoning Engine direct dispatch endpoint
@@ -152,7 +204,7 @@ async def query_reasoning_engine(request: Request) -> JSONResponse:
     check_rate_limit(client_ip)
 
     bearer_token = extract_bearer_token(request)
-    body = await request.json()
+    body = await read_request_body(request)
 
     # Inbound Replay Protection (Fail-Closed)
     token_fingerprint = hashlib.sha256(bearer_token.encode("utf-8")).hexdigest()

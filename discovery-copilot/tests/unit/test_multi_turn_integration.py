@@ -49,6 +49,8 @@ def _make_mock_validated_response(
                 chunk_id="chunk_01",
                 document_id="doc_01",
                 customer_name=customer,
+                document_name="3657b40bf264eb36_Uber_-_2008.pdf",
+                page_number=9,
                 exact_source_quote="high availability",
             )
         ],
@@ -108,7 +110,9 @@ async def test_adk_runner_multi_turn_memory_lifecycle():
             if ev.content and ev.content.parts:
                 turn1_response = ev.content.parts[0].text
 
-        assert turn1_response == mock_resp1.summary
+        assert turn1_response.startswith(mock_resp1.summary)
+        assert "Uber - 2008.pdf · Uber · Page 9" in turn1_response
+        assert all(identifier not in turn1_response for identifier in ("card_1111111122223333", "chunk_01", "doc_01"))
 
     # Verify session state now contains Uber in active_customers
     session = await session_service.get_session(
@@ -147,7 +151,7 @@ async def test_adk_runner_multi_turn_memory_lifecycle():
             if ev.content and ev.content.parts:
                 turn2_response = ev.content.parts[0].text
 
-        assert turn2_response == mock_resp2.summary
+        assert turn2_response.startswith(mock_resp2.summary)
         # Verify that orchestrator received a plan with resolved customer Uber
         call_args = mock_exec.call_args[0]
         executed_plan = call_args[0]

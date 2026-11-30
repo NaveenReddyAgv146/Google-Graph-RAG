@@ -136,15 +136,14 @@ def test_projected_vs_achieved_modal_preservation(populated_evidence_pack):
 
 
 def test_deterministic_fallback_synthesis_on_model_exception(populated_evidence_pack):
-    """Verify fallback response assembled from verified cards when model call fails."""
+    """Verify synthesis failures produce no inferred implementation claims or error details."""
     mock_bad_client = MagicMock()
     mock_bad_client.models.generate_content.side_effect = RuntimeError("Vertex AI rate limit 429")
 
     synth = GroundedAnswerSynthesizer(genai_client=mock_bad_client)
     res = synth.synthesize("query", populated_evidence_pack)
 
-    assert "compiled from verified customer solutions" in res.summary
-    assert len(res.claims) >= 1
-    assert res.claims[0].card_id == "card_uber"
-    assert "429" in res.insufficient_evidence_notes[0]
+    assert "couldn't verify" in res.summary
+    assert not res.claims
+    assert "429" not in str(res.insufficient_evidence_notes)
 

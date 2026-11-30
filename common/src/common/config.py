@@ -34,6 +34,7 @@ class Settings:
 
     # Vertex AI Foundation Models
     reasoning_model: str = os.getenv("REASONING_MODEL", "gemini-3.5-flash")
+    reasoning_location: str = os.getenv("GOOGLE_CLOUD_LOCATION", "global")
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "text-embedding-005")
     embedding_dimensions: int = int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
 

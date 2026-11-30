@@ -16,6 +16,7 @@ Integrates:
 from dataclasses import dataclass
 import json
 import logging
+import time
 from typing import Any
 
 from google.adk.tools import ToolContext
@@ -105,29 +106,41 @@ class HybridDiscoveryBridge:
         tech_id = technologies[0] if technologies else None
         keyword = query if len(query.split()) <= 6 else None
 
+        sql_started = time.monotonic()
         sql_candidates = self._retrieval_service.search_approved_solutions(
             principal_email=principal_email,
             keyword=keyword,
             tech_id=tech_id,
             limit=top_k * 2,
         )
+        logger.info("Discovery keyword retrieval: %.0f ms, %d cards",
+                    (time.monotonic() - sql_started) * 1000, len(sql_candidates))
 
         candidates_by_id: dict[str, ApprovedSolutionCard] = {c.card_id: c for c in sql_candidates}
 
         # Step 2: Vector Search & Chunk Linking (if embedding client provided)
         query_vec = None
         if self._embedding_client and query.strip():
+            stage = "Vertex query embedding"
+            stage_started = time.monotonic()
             try:
-                query_vec = self._embedding_client.get_embedding(query)
+                vector = self._embedding_client.embed_text(query, task_type="RETRIEVAL_QUERY")
+                logger.info("%s: %.0f ms", stage, (time.monotonic() - stage_started) * 1000)
+                stage = "Spanner vector retrieval"
+                stage_started = time.monotonic()
+                vector_linked_cards = self._search_vector_evidence_linked(
+                    query_vec=vector,
+                    principal_email=principal_email,
+                    limit=top_k * 2,
+                )
+                query_vec = vector
+                logger.info("%s: %.0f ms, %d cards",
+                            stage, (time.monotonic() - stage_started) * 1000, len(vector_linked_cards))
             except Exception as e:
-                logger.warning("Vertex AI query embedding failed, continuing with graph/SQL: %s", e)
+                logger.warning("%s failed after %.0f ms: %s",
+                               stage, (time.monotonic() - stage_started) * 1000, type(e).__name__)
 
         if query_vec is not None:
-            vector_linked_cards = self._search_vector_evidence_linked(
-                query_vec=query_vec,
-                principal_email=principal_email,
-                limit=top_k * 2,
-            )
             for card in vector_linked_cards:
                 if card.card_id not in candidates_by_id:
                     candidates_by_id[card.card_id] = card
@@ -193,7 +206,7 @@ class HybridDiscoveryBridge:
                     f"{c.project_name} {c.business_problem or ''} {c.proposed_solution or ''} {c.implemented_solution or ''}"
                     for c in revalidated_candidates
                 ]
-                card_embeddings = np.array(self._embedding_client.get_embeddings(card_texts))
+                card_embeddings = np.array(self._embedding_client.embed_texts(card_texts))
                 final_cards = compute_mmr(
                     query_embedding=np.array(query_vec),
                     candidate_embeddings=card_embeddings,
@@ -261,11 +274,13 @@ class HybridDiscoveryBridge:
                 SELECT sc.CardId, sc.DocumentId, d.FileName, sc.ProjectName, sc.BusinessProblem,
                        sc.ProposedSolution, sc.ImplementedSolution, sc.Outcome, sc.VerificationStatus, sc.OkfUri,
                        el.EvidenceId, el.ChunkId, el.PageNumber, el.SlideNumber, ec.Modality, ec.TextContent, el.Note,
-                       COSINE_DISTANCE(ec.Embedding768, @query_vec) AS distance
+                       COSINE_DISTANCE(ec.Embedding768, @query_vec) AS distance,
+                       el.DocumentId, source.FileName
                 FROM EvidenceChunks ec
-                JOIN EvidenceLinks el ON ec.ChunkId = el.ChunkId
+                JOIN EvidenceLinks el ON ec.ChunkId = el.ChunkId AND ec.DocumentId = el.DocumentId
                 JOIN SolutionCards sc ON el.CardId = sc.CardId
                 JOIN Documents d ON sc.DocumentId = d.DocumentId
+                JOIN Documents source ON el.DocumentId = source.DocumentId
                 WHERE sc.VerificationStatus = @approved_status
                   AND ec.Embedding768 IS NOT NULL
             """
@@ -279,7 +294,10 @@ class HybridDiscoveryBridge:
             }
 
             if authorized_docs is not None:
-                vector_sql += " AND sc.DocumentId IN UNNEST(@authorized_docs)"
+                vector_sql += (
+                    " AND sc.DocumentId IN UNNEST(@authorized_docs)"
+                    " AND el.DocumentId IN UNNEST(@authorized_docs)"
+                )
                 params["authorized_docs"] = authorized_docs
                 param_types["authorized_docs"] = spanner.param_types.Array(spanner.param_types.STRING)
 
@@ -312,8 +330,8 @@ class HybridDiscoveryBridge:
                     GroundedCitation(
                         evidence_id=r[10],
                         chunk_id=r[11],
-                        document_id=r[1],
-                        document_name=r[2],
+                        document_id=r[18],
+                        document_name=r[19],
                         page_number=r[12],
                         slide_number=r[13],
                         modality=r[14] or "TEXT",
@@ -335,7 +353,9 @@ _bridge_instance: HybridDiscoveryBridge | None = None
 def get_bridge() -> HybridDiscoveryBridge:
     global _bridge_instance
     if _bridge_instance is None:
-        _bridge_instance = HybridDiscoveryBridge()
+        _bridge_instance = HybridDiscoveryBridge(
+            embedding_client=VertexEmbeddingsClient(),
+        )
     return _bridge_instance
 
 

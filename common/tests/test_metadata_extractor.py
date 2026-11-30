@@ -136,7 +136,16 @@ def test_metadata_extractor_full_valid_extraction():
                 "relationship_type": "INTEGRATES_WITH",
                 "chunk_id": "chk_2",
                 "evidence_quote": "Payment Gateway subsystem integrates with the Inventory Core service",
-            }
+            },
+            {
+                "source_entity_name": "Payment Gateway",
+                "source_entity_category": "SUBSYSTEM",
+                "target_entity_name": "Inventory Core",
+                "target_entity_category": "SERVICE",
+                "relationship_type": "INTEGRATES_WITH",
+                "chunk_id": "chk_2",
+                "evidence_quote": "Payment Gateway subsystem integrates with the Inventory Core service",
+            },
         ],
     }
 
@@ -188,7 +197,8 @@ def test_metadata_extractor_full_valid_extraction():
     assert rel.target_name == "Inventory Core"
 
     # 5. Rejected
-    assert len(result.rejected_candidates) == 0
+    assert len(result.rejected_candidates) == 1
+    assert "Both endpoints" in result.rejected_candidates[0].rejection_reason
 
 
 # ============================================================================

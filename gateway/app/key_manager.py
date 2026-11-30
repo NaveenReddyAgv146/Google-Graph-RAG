@@ -1,9 +1,7 @@
 """Key manager for Gateway RS256 token minting and key rotation."""
 
-import json
 import logging
 import os
-from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from google.auth.crypt import RSASigner
@@ -22,24 +20,30 @@ class KeyManager:
 
     def _initialize_keys(self) -> None:
         """Loads private keys from environment or generates an ephemeral key pair for local/test."""
+        production = bool(os.getenv("K_SERVICE")) or os.getenv("ENVIRONMENT", "").lower() in {
+            "prod", "production",
+        }
         priv_key_env = os.getenv("GATEWAY_PRIVATE_KEY_PEM")
         if priv_key_env:
             try:
                 signer = RSASigner.from_string(priv_key_env, key_id=self._active_kid)
-                self._signers[self._active_kid] = signer
                 # Extract public key
                 priv_obj = serialization.load_pem_private_key(priv_key_env.encode(), password=None)
                 pem_pub = priv_obj.public_key().public_bytes(
                     encoding=serialization.Encoding.PEM,
                     format=serialization.PublicFormat.SubjectPublicKeyInfo,
                 ).decode("utf-8")
+                self._signers[self._active_kid] = signer
                 self._public_pems[self._active_kid] = pem_pub
                 logger.info("Loaded gateway private key from environment for kid='%s'", self._active_kid)
                 return
-            except Exception as exc:
-                logger.error("Failed to load GATEWAY_PRIVATE_KEY_PEM: %s", exc)
+            except (TypeError, ValueError) as exc:
+                if production:
+                    raise RuntimeError("Invalid GATEWAY_PRIVATE_KEY_PEM configuration") from exc
+                logger.warning("Invalid local gateway signing key; using an ephemeral key.")
 
-        # Fallback to ephemeral in-memory key pair
+        if production:
+            raise RuntimeError("GATEWAY_PRIVATE_KEY_PEM is required in production")
         self.generate_and_register_key(self._active_kid)
 
     def generate_and_register_key(self, kid: str) -> str:
